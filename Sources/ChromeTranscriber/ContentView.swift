@@ -1,0 +1,179 @@
+import SwiftUI
+import AppKit
+
+struct ContentView: View {
+    @EnvironmentObject private var controller: TranscriptionController
+    @AppStorage("alwaysOnTop") private var alwaysOnTop = false
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            transcript
+            Divider()
+            footer
+        }
+        .onAppear { applyWindowLevel() }
+        .onChange(of: alwaysOnTop) { applyWindowLevel() }
+    }
+
+    // MARK: - ヘッダー
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Button(action: controller.toggle) {
+                    Label(controller.isRunning ? "停止" : "開始",
+                          systemImage: controller.isRunning ? "stop.fill" : "record.circle")
+                        .frame(minWidth: 70)
+                }
+                .keyboardShortcut(.space, modifiers: [.command])
+                .buttonStyle(.borderedProminent)
+                .tint(controller.isRunning ? .red : .accentColor)
+                .disabled(controller.isLoadingModel)
+
+                Picker("モデル", selection: $controller.modelID) {
+                    ForEach(TranscriptionController.models) { model in
+                        Text(model.label).tag(model.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 230)
+                .disabled(controller.isRunning || controller.isLoadingModel)
+
+                Spacer()
+
+                Toggle("最前面", isOn: $alwaysOnTop)
+                    .toggleStyle(.checkbox)
+            }
+
+            HStack(spacing: 8) {
+                if controller.isLoadingModel {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Circle()
+                        .fill(controller.isRunning ? Color.red : Color.secondary.opacity(0.4))
+                        .frame(width: 8, height: 8)
+                }
+                Text(controller.status)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if controller.isRunning {
+                    LevelMeter(level: controller.level)
+                        .frame(width: 100, height: 6)
+                }
+            }
+
+            if let error = controller.errorMessage {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(12)
+    }
+
+    // MARK: - 文字起こし本文
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if controller.lines.isEmpty && controller.partial.isEmpty {
+                        Text(controller.isRunning
+                             ? "Chrome で動画を再生すると、ここに文字起こしが表示されます。"
+                             : "「開始」を押してから Chrome で動画を再生してください。")
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 20)
+                    }
+
+                    ForEach(controller.lines) { line in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(Self.timeFormatter.string(from: line.time))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(line.text)
+                                .font(.body)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .id(line.id)
+                    }
+
+                    if !controller.partial.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text("…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 52, alignment: .leading)
+                            Text(controller.partial)
+                                .foregroundStyle(.secondary)
+                                .italic()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(12)
+            }
+            .onChange(of: controller.lines.count) {
+                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: controller.partial) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+    }
+
+    // MARK: - フッター
+
+    private var footer: some View {
+        HStack {
+            Text("\(controller.lines.count) 行")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("コピー", systemImage: "doc.on.doc", action: controller.copyAll)
+                .disabled(controller.lines.isEmpty)
+            Button("保存…", systemImage: "square.and.arrow.down", action: controller.save)
+                .keyboardShortcut("s", modifiers: [.command])
+                .disabled(controller.lines.isEmpty)
+            Button("クリア", systemImage: "trash", action: controller.clear)
+                .disabled(controller.lines.isEmpty && controller.partial.isEmpty)
+        }
+        .padding(10)
+    }
+
+    private func applyWindowLevel() {
+        DispatchQueue.main.async {
+            for window in NSApp.windows where window.isVisible {
+                window.level = alwaysOnTop ? .floating : .normal
+            }
+        }
+    }
+}
+
+struct LevelMeter: View {
+    let level: Float
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.2))
+                Capsule()
+                    .fill(Color.green)
+                    .frame(width: geo.size.width * CGFloat(max(0, min(1, level))))
+            }
+        }
+        .animation(.linear(duration: 0.2), value: level)
+    }
+}

@@ -1,0 +1,22 @@
+# SwiftPM / build outputs
+.build/
+build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+xcuserdata/
+*.xcuserstate
+
+# Whisper / CoreML model caches (downloaded at runtime)
+huggingface/
+models/
+*.mlmodelc/
+*.mlpackage/
+
+# Archives / exported apps
+*.app/
+*.dmg
+*.zip
+
+# macOS
+.DS_Store

@@ -1,0 +1,63 @@
+# ChromeTranscriber
+
+Google Chrome で再生中の動画の音声を、Mac 上でほぼリアルタイムに日本語で文字起こしするアプリです。
+
+- **音声の取り込み**: ScreenCaptureKit で Chrome の音声だけを取得（BlackHole などの仮想デバイスは不要。他のアプリの音は入りません）
+- **文字起こし**: WhisperKit（Apple Silicon 向けに最適化された Whisper）をローカルで実行。無料で、音声は外部に送られません
+- **表示**: 数秒ごとに確定した文をタイムスタンプ付きで追加し、確定前の途中経過をグレーで表示
+- **その他**: コピー、テキスト保存（⌘S）、最前面表示、開始/停止（⌘Space）
+
+## 必要なもの
+
+- Apple Silicon の Mac、macOS 14 (Sonoma) 以降
+- Xcode 16 以降（`xcode-select -p` が Xcode を指していること）
+
+## ビルドと起動
+
+```bash
+cd ~/devel/ChromeTranscriber
+chmod +x build_app.sh
+./build_app.sh
+open build/ChromeTranscriber.app
+```
+
+初回ビルドは依存パッケージの取得で数分かかります。Xcode で開きたい場合は `open Package.swift` でも開けます（Xcode から実行すると、画面収録の許可は Xcode に対して求められます）。
+
+## 初回起動時
+
+1. 「開始」を押すと **画面収録とシステムオーディオ録音** の許可を求められます。
+   システム設定 › プライバシーとセキュリティ › 画面収録とシステムオーディオ録音 で ChromeTranscriber をオンにし、アプリを再起動してください。
+2. 選んだモデルが Hugging Face からダウンロードされます（高精度モデルは約630MB、初回のみ）。
+3. Chrome で動画を再生すると文字起こしが始まります。
+
+> アドホック署名のため、**ビルドし直すたびに画面収録の許可がリセットされる**ことがあります。その場合は設定で一度オフ→オンにしてください。
+
+## モデルの選び方
+
+| モデル | 特徴 |
+|---|---|
+| 高精度 (large-v3 / 約630MB) | 日本語の精度が最も高い。M1 以降なら概ねリアルタイムで追従 |
+| 高精度・非圧縮 (large-v3 turbo) | 圧縮なし版。サイズは大きいが、Mac では速度・精度ともに良好 |
+| 標準 (small) | 軽くて速い。精度はやや落ちる |
+| 軽量 (base) | 古めの Mac やバッテリー節約向け |
+
+## 調整ポイント
+
+`Sources/ChromeTranscriber/TranscriptionController.swift` の先頭付近で変えられます。
+
+- `maxSegmentSeconds`（12秒）: 話し続けているときに強制的に区切る長さ
+- `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
+- `language`（"ja"）: 英語の動画なら "en"
+
+## 構成
+
+```
+Package.swift                         依存関係（WhisperKit）
+Sources/ChromeTranscriber/
+  ChromeTranscriberApp.swift          アプリ本体
+  ContentView.swift                   画面
+  AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
+  TranscriptionController.swift       区切り判定と文字起こし
+Resources/Info.plist                  .app 用の設定
+build_app.sh                          .app を作るスクリプト
+```
