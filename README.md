@@ -1,18 +1,20 @@
+English | [日本語](README-ja.md)
+
 # ChromeTranscriber
 
-Google Chrome で再生中の動画の音声を、Mac 上でほぼリアルタイムに日本語で文字起こしするアプリです。
+A Mac app that transcribes the audio of videos playing in Google Chrome into Japanese text in near real time.
 
-- **音声の取り込み**: ScreenCaptureKit で Chrome の音声だけを取得（BlackHole などの仮想デバイスは不要。他のアプリの音は入りません）
-- **文字起こし**: WhisperKit（Apple Silicon 向けに最適化された Whisper）をローカルで実行。無料で、音声は外部に送られません
-- **表示**: 数秒ごとに確定した文をタイムスタンプ付きで追加し、確定前の途中経過をグレーで表示
-- **その他**: コピー、テキスト保存（⌘S）、最前面表示、開始/停止（⌘Space）
+- **Audio capture**: Uses ScreenCaptureKit to capture only Chrome's audio (no virtual device such as BlackHole needed, and sound from other apps is not picked up)
+- **Transcription**: Runs WhisperKit (Whisper optimized for Apple Silicon) locally. It is free, and your audio is never sent anywhere
+- **Display**: Every few seconds, finalized sentences are appended with timestamps, while the in-progress text is shown in gray
+- **Other**: Copy, save as text (⌘S), always on top, start/stop (⌘Space)
 
-## 必要なもの
+## Requirements
 
-- Apple Silicon の Mac、macOS 14 (Sonoma) 以降
-- Xcode 16 以降（`xcode-select -p` が Xcode を指していること）
+- An Apple Silicon Mac running macOS 14 (Sonoma) or later
+- Xcode 16 or later (`xcode-select -p` must point to Xcode)
 
-## ビルドと起動
+## Build and run
 
 ```bash
 cd ~/devel/ChromeTranscriber
@@ -21,43 +23,43 @@ chmod +x build_app.sh
 open build/ChromeTranscriber.app
 ```
 
-初回ビルドは依存パッケージの取得で数分かかります。Xcode で開きたい場合は `open Package.swift` でも開けます（Xcode から実行すると、画面収録の許可は Xcode に対して求められます）。
+The first build takes a few minutes to fetch dependencies. You can also open the project in Xcode with `open Package.swift` (when run from Xcode, the screen recording permission is requested for Xcode instead).
 
-## 初回起動時
+## First launch
 
-1. 「開始」を押すと **画面収録とシステムオーディオ録音** の許可を求められます。
-   システム設定 › プライバシーとセキュリティ › 画面収録とシステムオーディオ録音 で ChromeTranscriber をオンにし、アプリを再起動してください。
-2. 選んだモデルが Hugging Face からダウンロードされます（高精度モデルは約630MB、初回のみ）。
-3. Chrome で動画を再生すると文字起こしが始まります。
+1. When you press "Start" (開始), you will be asked for **Screen & System Audio Recording** permission.
+   Turn on ChromeTranscriber in System Settings › Privacy & Security › Screen & System Audio Recording, then restart the app.
+2. The selected model is downloaded from Hugging Face (the high-accuracy model is about 630 MB, first time only).
+3. Play a video in Chrome and transcription begins.
 
-> アドホック署名のため、**ビルドし直すたびに画面収録の許可がリセットされる**ことがあります。その場合は設定で一度オフ→オンにしてください。
+> Because the app is ad-hoc signed, **the screen recording permission may be reset every time you rebuild**. If that happens, turn it off and back on once in System Settings.
 
-## モデルの選び方
+## Choosing a model
 
-| モデル | 特徴 |
+| Model | Notes |
 |---|---|
-| 高精度 (large-v3 / 約630MB) | 日本語の精度が最も高い。M1 以降なら概ねリアルタイムで追従 |
-| 高精度・非圧縮 (large-v3 turbo) | 圧縮なし版。サイズは大きいが、Mac では速度・精度ともに良好 |
-| 標準 (small) | 軽くて速い。精度はやや落ちる |
-| 軽量 (base) | 古めの Mac やバッテリー節約向け |
+| High accuracy (large-v3 / about 630 MB) | Best Japanese accuracy. Keeps up in roughly real time on M1 or later |
+| High accuracy, uncompressed (large-v3 turbo) | Uncompressed version. Larger, but good speed and accuracy on a Mac |
+| Standard (small) | Light and fast, with somewhat lower accuracy |
+| Lightweight (base) | For older Macs or saving battery |
 
-## 調整ポイント
+## Tuning
 
-`Sources/ChromeTranscriber/TranscriptionController.swift` の先頭付近で変えられます。
+These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionController.swift`.
 
-- `maxSegmentSeconds`（12秒）: 話し続けているときに強制的に区切る長さ
-- `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
-- `language`（"ja"）: 英語の動画なら "en"
+- `maxSegmentSeconds` (12 seconds): length at which speech is force-split when someone keeps talking
+- `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
+- `language` ("ja"): set to "en" for English videos
 
-## 構成
+## Project layout
 
 ```
-Package.swift                         依存関係（WhisperKit）
+Package.swift                         Dependencies (WhisperKit)
 Sources/ChromeTranscriber/
-  ChromeTranscriberApp.swift          アプリ本体
-  ContentView.swift                   画面
-  AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
-  TranscriptionController.swift       区切り判定と文字起こし
-Resources/Info.plist                  .app 用の設定
-build_app.sh                          .app を作るスクリプト
+  ChromeTranscriberApp.swift          App entry point
+  ContentView.swift                   UI
+  AudioCapture.swift                  Chrome audio capture and 16 kHz conversion
+  TranscriptionController.swift       Segmentation and transcription
+Resources/Info.plist                  Settings for the .app
+build_app.sh                          Script that builds the .app
 ```
