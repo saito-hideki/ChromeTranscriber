@@ -43,13 +43,24 @@ The first build takes a few minutes to fetch dependencies. You can also open the
 | Standard (small) | Light and fast, with somewhat lower accuracy |
 | Lightweight (base) | For older Macs or saving battery |
 
+## Language mode
+
+Pick the language mode from the menu next to the model picker.
+
+| Mode | Behavior |
+|---|---|
+| 日本語＋英語 (Japanese + English, default) | Transcribes in Japanese but keeps English words and sentences in English. If a segment comes back empty, it is retried with automatic language detection |
+| 言語を自動判定 (Auto-detect) | Detects the language for each segment. Good for English-only videos |
+| 日本語のみ (Japanese only) | Fixes the language to Japanese (the previous behavior) |
+
 ## Tuning
 
 These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionController.swift`.
 
 - `maxSegmentSeconds` (12 seconds): length at which speech is force-split when someone keeps talking
 - `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
-- `language` ("ja"): set to "en" for English videos
+- `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
+- `mixedPrompt`: example text given to Whisper in "Japanese + English" mode to show that English should be kept as is
 
 ## Project layout
 

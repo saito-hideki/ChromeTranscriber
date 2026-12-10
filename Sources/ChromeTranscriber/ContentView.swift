@@ -47,6 +47,15 @@ struct ContentView: View {
                 .frame(maxWidth: 230)
                 .disabled(controller.isRunning || controller.isLoadingModel)
 
+                Picker("言語", selection: $controller.languageMode) {
+                    ForEach(LanguageMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 150)
+                .help("日本語＋英語: 英語の部分も英語のまま残します。自動判定: 区間ごとに言語を判定します。")
+
                 Spacer()
 
                 Toggle("最前面", isOn: $alwaysOnTop)

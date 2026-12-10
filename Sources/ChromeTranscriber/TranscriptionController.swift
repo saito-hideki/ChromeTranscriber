@@ -39,6 +39,26 @@ struct ModelOption: Identifiable, Hashable {
     let label: String
 }
 
+/// 文字起こしの言語モード
+enum LanguageMode: String, CaseIterable, Identifiable {
+    /// 日本語で起こしつつ、英語の部分も英語のまま残す（推奨）
+    case mixed
+    /// 区間ごとに言語を自動判定する（英語だけの動画など）
+    case auto
+    /// 日本語に固定する（従来の動作）
+    case japanese
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .mixed: return "日本語＋英語"
+        case .auto: return "言語を自動判定"
+        case .japanese: return "日本語のみ"
+        }
+    }
+}
+
 @MainActor
 final class TranscriptionController: ObservableObject {
     static let models: [ModelOption] = [
@@ -58,10 +78,16 @@ final class TranscriptionController: ObservableObject {
     @Published var modelID: String {
         didSet { UserDefaults.standard.set(modelID, forKey: "modelID") }
     }
+    @Published var languageMode: LanguageMode {
+        didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "languageMode") }
+    }
 
     // 調整用パラメータ
     private let sampleRate = 16_000
     private let language = "ja"
+    /// 日本語＋英語モードで Whisper に渡す「直前の文脈」。
+    /// 英単語・英文をカタカナ化したり読み飛ばしたりせず、そのまま書く文体だと教える。
+    private let mixedPrompt = "今日はmeetingで新しいAPIのdesignについて話します。So, let's get started. では始めましょう。"
     private let tickInterval: Duration = .milliseconds(1000)
     private let maxSegmentSeconds = 12.0     // これより長くなったら強制的に確定
     private let minSegmentSeconds = 2.0      // これ以上 + 無音で確定
@@ -82,10 +108,12 @@ final class TranscriptionController: ObservableObject {
     private let capture = AudioCapture()
     private let store = SampleStore()
     private var loopTask: Task<Void, Never>?
+    private var mixedPromptTokens: [Int]?
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "modelID")
         modelID = Self.models.contains(where: { $0.id == saved }) ? saved! : Self.models[0].id
+        languageMode = LanguageMode(rawValue: UserDefaults.standard.string(forKey: "languageMode") ?? "") ?? .mixed
     }
 
     // MARK: - 操作
@@ -190,9 +218,14 @@ final class TranscriptionController: ObservableObject {
         defer { isLoadingModel = false }
         status = "モデルを準備中…（初回はダウンロードに数分かかります）"
         whisper = nil
+        mixedPromptTokens = nil
         let pipe = try await WhisperKit(WhisperKitConfig(model: modelID))
         whisper = pipe
         loadedModelID = modelID
+        if let tokenizer = pipe.tokenizer {
+            mixedPromptTokens = tokenizer.encode(text: " " + mixedPrompt)
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+        }
     }
 
     // MARK: - メインループ
@@ -218,8 +251,8 @@ final class TranscriptionController: ObservableObject {
             await commit(all)
         } else if seconds >= minPartialSeconds && rms(all) >= silenceRMS {
             // 確定前の途中経過（グレー表示）
-            let text = await transcribe(all)
-            if isRunning { partial = text }
+            let text = await transcribe(all, allowRetry: false)
+            if isRunning { partial = isHallucination(text) ? "" : text }
         }
     }
 
@@ -228,22 +261,58 @@ final class TranscriptionController: ObservableObject {
             partial = ""
             return
         }
-        let text = await transcribe(samples)
+        let text = await transcribe(samples, allowRetry: true)
         partial = ""
-        guard !text.isEmpty, !hallucinations.contains(text) else { return }
+        guard !isHallucination(text) else { return }
         lines.append(TranscriptLine(time: Date(), text: text))
     }
 
-    private func transcribe(_ samples: [Float]) async -> String {
-        guard let whisper else { return "" }
+    private func isHallucination(_ text: String) -> Bool {
+        if text.isEmpty || hallucinations.contains(text) { return true }
+        // プロンプトをそのまま繰り返しただけの出力も捨てる
+        if languageMode == .mixed, text.count >= 10, mixedPrompt.contains(text) || text.contains(mixedPrompt) { return true }
+        return false
+    }
+
+    /// 1回目の結果が空（Whisper が「無音」と判断して区間ごと捨てた）なのに音が鳴っていた場合、
+    /// 言語自動判定で起こし直す。日本語固定のまま英語を聞かせると、
+    /// 自信のなさから区間全体が無音扱いになり「英語が入るとスキップされる」原因になる。
+    private func transcribe(_ samples: [Float], allowRetry: Bool) async -> String {
+        guard whisper != nil else { return "" }
+        let first = await runWhisper(samples, options: decodingOptions(for: languageMode))
+        guard allowRetry, languageMode != .japanese, isHallucination(first) else { return first }
+
+        var retry = decodingOptions(for: .auto)
+        // 再試行では「無音なら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
+        retry.noSpeechThreshold = 0.8
+        let second = await runWhisper(samples, options: retry)
+        return isHallucination(second) ? first : second
+    }
+
+    private func decodingOptions(for mode: LanguageMode) -> DecodingOptions {
         var options = DecodingOptions()
         options.task = .transcribe
-        options.language = language
         options.temperature = 0
         options.usePrefillPrompt = true
-        options.detectLanguage = false
         options.skipSpecialTokens = true
         options.withoutTimestamps = true
+        switch mode {
+        case .japanese:
+            options.language = language
+            options.detectLanguage = false
+        case .mixed:
+            options.language = language
+            options.detectLanguage = false
+            options.promptTokens = mixedPromptTokens
+        case .auto:
+            options.language = nil
+            options.detectLanguage = true
+        }
+        return options
+    }
+
+    private func runWhisper(_ samples: [Float], options: DecodingOptions) async -> String {
+        guard let whisper else { return "" }
         do {
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
             return results.map(\.text).joined()
