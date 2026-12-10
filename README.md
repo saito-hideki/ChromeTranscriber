@@ -63,3 +63,13 @@ Sources/ChromeTranscriber/
 Resources/Info.plist                  Settings for the .app
 build_app.sh                          Script that builds the .app
 ```
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Hideki Saito.
+
+Licenses for third-party software used by this app are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+
+## Trademarks
+
+Google Chrome is a trademark of Google LLC. This project is not affiliated with, endorsed by, or sponsored by Google LLC.

@@ -63,3 +63,14 @@ Sources/ChromeTranscriber/
 Resources/Info.plist                  .app 用の設定
 build_app.sh                          .app を作るスクリプト
 ```
+
+## ライセンス
+
+[MIT License](LICENSE) で公開しています。Copyright (c) 2026 Hideki Saito
+
+このアプリが利用しているサードパーティ製ソフトウェアのライセンスは [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) にまとめています。
+
+## 商標について
+
+Google Chrome is a trademark of Google LLC.
+Google Chrome は Google LLC の商標です。本プロジェクトは Google LLC とは関係がなく、同社による承認や支援を受けたものではありません。

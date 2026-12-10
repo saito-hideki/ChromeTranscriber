@@ -14,6 +14,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/ChromeTranscriber" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
+# ライセンスとサードパーティのライセンス表示を同梱
+cp LICENSE THIRD_PARTY_NOTICES "$APP/Contents/Resources/"
 # 依存パッケージのリソースバンドルを同梱
 find "$BIN_DIR" -maxdepth 1 -name "*.bundle" -exec cp -R {} "$APP/Contents/Resources/" \;
 
