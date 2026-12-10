@@ -11,7 +11,7 @@ Google Chrome で再生中の動画の音声を、Mac 上でほぼリアルタ�
 
 ## 必要なもの
 
-- Apple Silicon の Mac、macOS 14 (Sonoma) 以降
+- Apple Silicon の Mac、macOS 14 (Sonoma) 以降（翻訳は macOS 15 Sequoia 以降）
 - Xcode 16 以降（`xcode-select -p` が Xcode を指していること）
 
 ## ビルドと起動
@@ -50,8 +50,17 @@ open build/ChromeTranscriber.app
 | モード | 動作 |
 |---|---|
 | 日本語＋英語（既定） | 日本語で起こしつつ、英単語や英文は英語のまま残す。区間が空振りしたときは言語自動判定で起こし直す |
-| 言語を自動判定 | 区間ごとに言語を判定する。英語だけの動画向け |
+| 言語を自動判定 | 区間ごとに言語を判定する。言語が切り替わる・わからない動画向け |
 | 日本語のみ | 日本語に固定する（従来の動作） |
+| 英語のみ | 英語に固定する。英語の動画向け。日本語の発話は英訳されたりスキップされたりすることがある |
+
+## 翻訳
+
+翻訳メニューで翻訳先を選びます（翻訳なし／日本語／英語／中国語（簡体）／韓国語／フランス語／ドイツ語／スペイン語）。確定した行ごとに翻訳し、原文の下にグレーで表示します。コピーと保存では原文の次の行に訳文が入ります。
+
+- 翻訳は Apple のオンデバイス翻訳（Translation フレームワーク、macOS 15 以降）を使います。音声も文字も Mac の外には送りません。macOS 14 ではメニューが選べません。
+- 初めて使う言語の組み合わせでは、言語のダウンロード確認が表示されます。システム設定 › 一般 › 言語と地域 › 翻訳言語 からも管理できます。
+- すでに翻訳先と同じ言語の行は訳しません。翻訳先を選んだ後に確定した行から翻訳します。
 
 ## 調整ポイント
 
@@ -61,6 +70,7 @@ open build/ChromeTranscriber.app
 - `softSegmentSeconds`（5秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.25秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
 - `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
 - `language`（"ja"）: 「日本語＋英語」「日本語のみ」モードで使う主言語
+- 翻訳先の言語: `Sources/ChromeTranscriber/LiveTranslation.swift` の `TranslationTarget` で追加・削除できます
 - `mixedPrompt`: 「日本語＋英語」モードで Whisper に渡す例文。英語をそのまま書く文体だと教えるためのもの
 
 ## 構成
@@ -72,6 +82,7 @@ Sources/ChromeTranscriber/
   ContentView.swift                   画面
   AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
   TranscriptionController.swift       区切り判定と文字起こし
+  LiveTranslation.swift               オンデバイス翻訳（macOS 15 以降）
 Resources/Info.plist                  .app 用の設定
 build_app.sh                          .app を作るスクリプト
 ```

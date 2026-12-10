@@ -11,7 +11,7 @@ A Mac app that transcribes the audio of videos playing in Google Chrome into Jap
 
 ## Requirements
 
-- An Apple Silicon Mac running macOS 14 (Sonoma) or later
+- An Apple Silicon Mac running macOS 14 (Sonoma) or later (translation requires macOS 15 Sequoia or later)
 - Xcode 16 or later (`xcode-select -p` must point to Xcode)
 
 ## Build and run
@@ -50,8 +50,17 @@ Pick the language mode from the menu next to the model picker.
 | Mode | Behavior |
 |---|---|
 | 日本語＋英語 (Japanese + English, default) | Transcribes in Japanese but keeps English words and sentences in English. If a segment comes back empty, it is retried with automatic language detection |
-| 言語を自動判定 (Auto-detect) | Detects the language for each segment. Good for English-only videos |
+| 言語を自動判定 (Auto-detect) | Detects the language for each segment. Good for videos whose language varies or is unknown |
 | 日本語のみ (Japanese only) | Fixes the language to Japanese (the previous behavior) |
+| 英語のみ (English only) | Fixes the language to English. For English videos; Japanese speech may be translated into English or skipped |
+
+## Translation
+
+Pick a target language from the translation menu (翻訳なし = no translation, Japanese, English, Chinese (Simplified), Korean, French, German, Spanish). Each finalized line is translated and shown in gray under the original. Copy and Save include the translation on the line after the original.
+
+- Translation uses Apple's on-device Translation framework (macOS 15 or later). Audio and text never leave the Mac. On macOS 14 the menu is disabled.
+- The first time you use a language pair, macOS asks to download the language. You can also manage languages in System Settings › General › Language & Region › Translation Languages.
+- Lines that are already in the target language are not translated. Only lines finalized after you choose a target are translated.
 
 ## Tuning
 
@@ -61,6 +70,7 @@ These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionCon
 - `softSegmentSeconds` (5 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.25 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
 - `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
+- Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
 - `mixedPrompt`: example text given to Whisper in "Japanese + English" mode to show that English should be kept as is
 
 ## Project layout
@@ -72,6 +82,7 @@ Sources/ChromeTranscriber/
   ContentView.swift                   UI
   AudioCapture.swift                  Chrome audio capture and 16 kHz conversion
   TranscriptionController.swift       Segmentation and transcription
+  LiveTranslation.swift               On-device translation (macOS 15+)
 Resources/Info.plist                  Settings for the .app
 build_app.sh                          Script that builds the .app
 ```

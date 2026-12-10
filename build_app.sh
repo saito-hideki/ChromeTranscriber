@@ -14,6 +14,20 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/ChromeTranscriber" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
+
+# ビルドID: git の短いコミットハッシュ（未コミットの変更があれば "-dirty" 付き）。
+# git が使えない／コミットが無いときはビルド日時を使う。
+if BUILD_ID="$(git rev-parse --short HEAD 2>/dev/null)"; then
+    if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+        BUILD_ID="${BUILD_ID}-dirty"
+    fi
+else
+    BUILD_ID="$(date +%Y%m%d.%H%M%S)"
+fi
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_ID" "$APP/Contents/Info.plist"
+echo "==> バージョン: $VERSION (build $BUILD_ID)"
+
 # ライセンスとサードパーティのライセンス表示を同梱
 cp LICENSE THIRD_PARTY_NOTICES "$APP/Contents/Resources/"
 # 依存パッケージのリソースバンドルを同梱
@@ -23,5 +37,5 @@ echo "==> 署名（ローカル用のアドホック署名）"
 codesign --force --deep --sign - "$APP"
 
 echo
-echo "完成: $(pwd)/$APP"
+echo "完成: $(pwd)/$APP  (v$VERSION, build $BUILD_ID)"
 echo "起動: open \"$APP\""

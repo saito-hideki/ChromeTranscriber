@@ -6,6 +6,10 @@ struct TranscriptLine: Identifiable, Equatable {
     let id = UUID()
     let time: Date
     let text: String
+    /// 確定した時点の翻訳先（翻訳なしなら .none）
+    var translationTarget: TranslationTarget = .none
+    /// 訳文。nil は未翻訳、空文字は「訳さない／訳せなかった」
+    var translation: String?
 }
 
 /// キャプチャ用キューとメインスレッドの両方から触るサンプル置き場
@@ -43,10 +47,12 @@ struct ModelOption: Identifiable, Hashable {
 enum LanguageMode: String, CaseIterable, Identifiable {
     /// 日本語で起こしつつ、英語の部分も英語のまま残す（推奨）
     case mixed
-    /// 区間ごとに言語を自動判定する（英語だけの動画など）
+    /// 区間ごとに言語を自動判定する（言語が切り替わる動画など）
     case auto
     /// 日本語に固定する（従来の動作）
     case japanese
+    /// 英語に固定する（英語の動画向け）
+    case english
 
     var id: String { rawValue }
 
@@ -55,6 +61,7 @@ enum LanguageMode: String, CaseIterable, Identifiable {
         case .mixed: return "日本語＋英語"
         case .auto: return "言語を自動判定"
         case .japanese: return "日本語のみ"
+        case .english: return "英語のみ"
         }
     }
 }
@@ -83,10 +90,14 @@ final class TranscriptionController: ObservableObject {
     @Published var languageMode: LanguageMode {
         didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "languageMode") }
     }
+    @Published var translationTarget: TranslationTarget {
+        didSet { UserDefaults.standard.set(translationTarget.rawValue, forKey: "translationTarget") }
+    }
 
     // 調整用パラメータ
     private let sampleRate = 16_000
     private let language = "ja"
+    private let englishLanguage = "en"
     /// 日本語＋英語モードで Whisper に渡す「直前の文脈」。
     /// 英単語・英文をカタカナ化したり読み飛ばしたりせず、そのまま書く文体だと教える。
     private let mixedPrompt = "今日はmeetingで新しいAPIのdesignについて話します。So, let's get started. では始めましょう。"
@@ -109,6 +120,9 @@ final class TranscriptionController: ObservableObject {
         "チャンネル登録よろしくお願いします", "チャンネル登録よろしくお願いします。",
         "おやすみなさい", "おやすみなさい。",
         "(音楽)", "（音楽）", "♪", "...", "。",
+        // 英語モード・自動判定で無音や BGM のときに出がちなもの
+        "Thanks for watching!", "Thanks for watching.", "Thank you for watching!", "Thank you for watching.",
+        "Please subscribe to my channel.", "(music)", "[music]", "[Music]", "(Music)", ".",
     ]
 
     private var whisper: WhisperKit?
@@ -124,6 +138,8 @@ final class TranscriptionController: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: "modelID")
         modelID = Self.models.contains(where: { $0.id == saved }) ? saved! : Self.models[0].id
         languageMode = LanguageMode(rawValue: UserDefaults.standard.string(forKey: "languageMode") ?? "") ?? .mixed
+        let savedTarget = TranslationTarget(rawValue: UserDefaults.standard.string(forKey: "translationTarget") ?? "") ?? .none
+        translationTarget = TranslationTarget.isSupported ? savedTarget : .none
     }
 
     // MARK: - 操作
@@ -202,7 +218,35 @@ final class TranscriptionController: ObservableObject {
     var fullText: String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
-        return lines.map { "[\(formatter.string(from: $0.time))] \($0.text)" }.joined(separator: "\n")
+        return lines.map { line in
+            var entry = "[\(formatter.string(from: line.time))] \(line.text)"
+            if let translation = line.translation, !translation.isEmpty {
+                entry += "\n           → \(translation)"
+            }
+            return entry
+        }.joined(separator: "\n")
+    }
+
+    // MARK: - 翻訳（実際の翻訳は LiveTranslation.swift）
+
+    /// 翻訳元の言語。言語を固定しているモードではそれを使い、それ以外は自動判定（nil）
+    var translationSourceCode: String? {
+        switch languageMode {
+        case .japanese: return language
+        case .english: return englishLanguage
+        case .mixed, .auto: return nil
+        }
+    }
+
+    /// まだ訳していない行のうち、いちばん古いもの
+    func nextLineToTranslate() -> TranscriptLine? {
+        guard translationTarget != .none else { return nil }
+        return lines.first { $0.translation == nil && $0.translationTarget == translationTarget }
+    }
+
+    func setTranslation(_ text: String, for id: UUID) {
+        guard let index = lines.firstIndex(where: { $0.id == id }) else { return }
+        lines[index].translation = text
     }
 
     func copyAll() {
@@ -309,7 +353,7 @@ final class TranscriptionController: ObservableObject {
         partial = ""
         backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
         guard !isHallucination(text) else { return }
-        lines.append(TranscriptLine(time: startedAt, text: text))
+        lines.append(TranscriptLine(time: startedAt, text: text, translationTarget: translationTarget))
     }
 
     private func isHallucination(_ text: String) -> Bool {
@@ -325,7 +369,7 @@ final class TranscriptionController: ObservableObject {
     private func transcribe(_ samples: [Float], allowRetry: Bool) async -> String {
         guard whisper != nil else { return "" }
         let first = await runWhisper(samples, options: decodingOptions(for: languageMode))
-        guard allowRetry, languageMode != .japanese, isHallucination(first) else { return first }
+        guard allowRetry, languageMode == .mixed || languageMode == .auto, isHallucination(first) else { return first }
 
         var retry = decodingOptions(for: .auto)
         // 再試行では「無音なら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
@@ -349,6 +393,9 @@ final class TranscriptionController: ObservableObject {
             options.language = language
             options.detectLanguage = false
             options.promptTokens = mixedPromptTokens
+        case .english:
+            options.language = englishLanguage
+            options.detectLanguage = false
         case .auto:
             options.language = nil
             options.detectLanguage = true

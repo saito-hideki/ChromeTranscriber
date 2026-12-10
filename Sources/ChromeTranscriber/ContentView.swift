@@ -19,6 +19,7 @@ struct ContentView: View {
             Divider()
             footer
         }
+        .modifier(LiveTranslationModifier(controller: controller))
         .onAppear { applyWindowLevel() }
         .onChange(of: alwaysOnTop) { applyWindowLevel() }
     }
@@ -54,7 +55,19 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 150)
-                .help("日本語＋英語: 英語の部分も英語のまま残します。自動判定: 区間ごとに言語を判定します。")
+                .help("日本語＋英語: 英語の部分も英語のまま残します。自動判定: 区間ごとに言語を判定します。英語のみ: 英語の動画向けです。")
+
+                Picker("翻訳", selection: $controller.translationTarget) {
+                    ForEach(TranslationTarget.allCases) { target in
+                        Text(target.label).tag(target)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 170)
+                .disabled(!TranslationTarget.isSupported)
+                .help(TranslationTarget.isSupported
+                      ? "確定した行を Mac 内で翻訳して、原文の下に表示します（外部には送信しません）。"
+                      : "翻訳には macOS 15 以降が必要です。")
 
                 Spacer()
 
@@ -115,10 +128,22 @@ struct ContentView: View {
                             Text(Self.timeFormatter.string(from: line.time))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Text(line.text)
-                                .font(.body)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(line.text)
+                                    .font(.body)
+                                    .textSelection(.enabled)
+                                if let translation = line.translation, !translation.isEmpty {
+                                    Text(translation)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                } else if line.translation == nil, line.translationTarget != .none {
+                                    Text("翻訳中…")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .id(line.id)
                     }
@@ -146,6 +171,9 @@ struct ContentView: View {
             .onChange(of: controller.partial) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
+            .onChange(of: controller.lines.last?.translation) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
         }
     }
 
@@ -156,6 +184,11 @@ struct ContentView: View {
             Text("\(controller.lines.count) 行")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Text(AppVersion.display)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+                .help("バージョンとビルドID")
             Spacer()
             Button("コピー", systemImage: "doc.on.doc", action: controller.copyAll)
                 .disabled(controller.lines.isEmpty)
