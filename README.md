@@ -57,7 +57,8 @@ Pick the language mode from the menu next to the model picker.
 
 These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionController.swift`.
 
-- `maxSegmentSeconds` (12 seconds): length at which speech is force-split when someone keeps talking
+- `maxSegmentSeconds` (10 seconds): length at which speech is force-split when someone keeps talking
+- `softSegmentSeconds` (5 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.25 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
 - `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - `mixedPrompt`: example text given to Whisper in "Japanese + English" mode to show that English should be kept as is

@@ -73,6 +73,12 @@ struct ContentView: View {
                 Text(controller.status)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if controller.isRunning && controller.backlogSeconds >= controller.lagWarningSeconds {
+                    Label("処理が約\(Int(controller.backlogSeconds))秒遅れています", systemImage: "tortoise")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .help("音声に処理が追いついていません。軽いモデルに切り替えると改善します。")
+                }
                 Spacer()
                 if controller.isRunning {
                     LevelMeter(level: controller.level)

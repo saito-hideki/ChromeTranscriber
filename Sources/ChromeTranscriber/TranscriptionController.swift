@@ -75,6 +75,8 @@ final class TranscriptionController: ObservableObject {
     @Published var isLoadingModel = false
     @Published var level: Float = 0
     @Published var errorMessage: String?
+    /// まだ確定していない音声の長さ（秒）。大きいままなら処理が追いついていない
+    @Published var backlogSeconds: Double = 0
     @Published var modelID: String {
         didSet { UserDefaults.standard.set(modelID, forKey: "modelID") }
     }
@@ -88,12 +90,18 @@ final class TranscriptionController: ObservableObject {
     /// 日本語＋英語モードで Whisper に渡す「直前の文脈」。
     /// 英単語・英文をカタカナ化したり読み飛ばしたりせず、そのまま書く文体だと教える。
     private let mixedPrompt = "今日はmeetingで新しいAPIのdesignについて話します。So, let's get started. では始めましょう。"
-    private let tickInterval: Duration = .milliseconds(1000)
-    private let maxSegmentSeconds = 12.0     // これより長くなったら強制的に確定
+    private let tickInterval: Duration = .milliseconds(250)  // 区切りの検出間隔（途中経過の更新間隔とは別）
+    private let maxSegmentSeconds = 10.0     // これより長くなったら強制的に確定
+    private let softSegmentSeconds = 5.0     // これを超えたら息継ぎ程度の短い間でも確定
     private let minSegmentSeconds = 2.0      // これ以上 + 無音で確定
     private let silenceTailSeconds = 0.6     // 末尾がこの長さ無音なら区切りとみなす
+    private let pauseWindowSeconds = 0.25    // 息継ぎとみなす短い間の長さ
+    private let pauseRelativeLevel: Float = 0.25  // 区間の平均音量の何割以下を「間」とみなすか
     private let silenceRMS: Float = 0.008    // 無音判定のしきい値
     private let minPartialSeconds = 1.0
+    private let minPartialInterval = 1.0     // 途中経過を更新する最短間隔（秒）
+    /// 未確定の音声がこれ以上たまったら「遅れている」と表示する
+    var lagWarningSeconds: Double { maxSegmentSeconds + 4 }
 
     /// 無音・BGM で Whisper がよく出す決まり文句（これだけの行は捨てる）
     private let hallucinations: Set<String> = [
@@ -109,6 +117,8 @@ final class TranscriptionController: ObservableObject {
     private let store = SampleStore()
     private var loopTask: Task<Void, Never>?
     private var mixedPromptTokens: [Int]?
+    private var lastPartialEnd: ContinuousClock.Instant?
+    private var lastPartialDuration: Double = 0
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "modelID")
@@ -132,6 +142,9 @@ final class TranscriptionController: ObservableObject {
 
             store.clear()
             partial = ""
+            backlogSeconds = 0
+            lastPartialEnd = nil
+            lastPartialDuration = 0
             let store = self.store
             capture.onSamples = { samples in store.append(samples) }
             capture.onError = { [weak self] error in
@@ -170,11 +183,13 @@ final class TranscriptionController: ObservableObject {
         // 残っている音声を確定させる
         let remaining = store.snapshot()
         store.clear()
+        let remainingStart = Date().addingTimeInterval(-Double(remaining.count) / Double(sampleRate))
         if Double(remaining.count) / Double(sampleRate) >= 0.5, rms(remaining) >= silenceRMS {
             status = "残りを文字起こし中…"
-            await commit(remaining)
+            await commit(remaining, startedAt: remainingStart)
         }
         partial = ""
+        backlogSeconds = 0
         level = 0
         status = "停止中"
     }
@@ -230,41 +245,71 @@ final class TranscriptionController: ObservableObject {
 
     // MARK: - メインループ
 
+    /// 250ms ごとに呼ばれる。区切りが見つかればすぐ確定し、途中経過の文字起こしは
+    /// 前回かかった時間に応じて間引く（途中経過のせいで確定が遅れないようにする）。
     private func tick() async {
         let all = store.snapshot()
         let count = all.count
         let seconds = Double(count) / Double(sampleRate)
         level = min(1, rms(all.suffix(sampleRate / 4)) * 8)
+        backlogSeconds = seconds
 
         guard seconds >= 0.5 else { return }
 
+        // バッファ先頭の音声が鳴っていたおおよその時刻（行のタイムスタンプに使う）
+        let bufferStart = Date().addingTimeInterval(-seconds)
         let tailCount = Int(silenceTailSeconds * Double(sampleRate))
         let tailSilent = rms(all.suffix(tailCount)) < silenceRMS
 
-        if seconds >= maxSegmentSeconds {
-            // 長くなりすぎたので、直近3秒のうち一番静かなところで区切る
-            let split = quietestSplit(in: all, searchSeconds: 3.0)
-            store.dropFirst(split)
-            await commit(Array(all.prefix(split)))
-        } else if seconds >= minSegmentSeconds && tailSilent {
+        if seconds >= minSegmentSeconds && tailSilent {
+            // はっきりした無音: 全部確定
             store.dropFirst(count)
-            await commit(all)
-        } else if seconds >= minPartialSeconds && rms(all) >= silenceRMS {
+            await commit(all, startedAt: bufferStart)
+        } else if seconds >= maxSegmentSeconds {
+            // 話し続けていて長くなった: 先頭 maxSegmentSeconds 以内の一番静かなところで区切る。
+            // 処理が遅れてバッファが長くなっていても、1回に起こす長さを抑えて追いつく。
+            let split = naturalPause(in: all) ?? quietestSplit(
+                in: all,
+                from: max(minSegmentSeconds, maxSegmentSeconds - 4),
+                to: maxSegmentSeconds)
+            store.dropFirst(split)
+            await commit(Array(all.prefix(split)), startedAt: bufferStart)
+        } else if seconds >= softSegmentSeconds, let split = naturalPause(in: all) {
+            // 途切れない会話でも、息継ぎ程度の短い間があればそこで確定
+            store.dropFirst(split)
+            await commit(Array(all.prefix(split)), startedAt: bufferStart)
+        } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceRMS {
             // 確定前の途中経過（グレー表示）
+            let started = ContinuousClock.now
             let text = await transcribe(all, allowRetry: false)
+            let end = ContinuousClock.now
+            lastPartialDuration = Self.seconds(end - started)
+            lastPartialEnd = end
             if isRunning { partial = isHallucination(text) ? "" : text }
         }
     }
 
-    private func commit(_ samples: [Float]) async {
+    /// 途中経過の文字起こしは、前回かかった時間と同じだけ休んでから行う（処理時間の半分以下に抑える）
+    private func shouldUpdatePartial() -> Bool {
+        guard let lastPartialEnd else { return true }
+        let interval = max(minPartialInterval, lastPartialDuration)
+        return Self.seconds(ContinuousClock.now - lastPartialEnd) >= interval
+    }
+
+    private static func seconds(_ d: Duration) -> Double {
+        Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
+    private func commit(_ samples: [Float], startedAt: Date) async {
         guard rms(samples) >= silenceRMS else {
             partial = ""
             return
         }
         let text = await transcribe(samples, allowRetry: true)
         partial = ""
+        backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
         guard !isHallucination(text) else { return }
-        lines.append(TranscriptLine(time: Date(), text: text))
+        lines.append(TranscriptLine(time: startedAt, text: text))
     }
 
     private func isHallucination(_ text: String) -> Bool {
@@ -332,14 +377,15 @@ final class TranscriptionController: ObservableObject {
         return (sum / Float(samples.count)).squareRoot()
     }
 
-    /// 末尾 searchSeconds 秒の範囲で、0.1秒窓の音量が最小になる位置を返す
-    private func quietestSplit(in samples: [Float], searchSeconds: Double) -> Int {
+    /// from〜to 秒の範囲で、0.1秒窓の音量が最小になる位置を返す
+    private func quietestSplit(in samples: [Float], from: Double, to: Double) -> Int {
         let window = sampleRate / 10
-        let start = max(0, samples.count - Int(searchSeconds * Double(sampleRate)))
-        var best = samples.count
+        let start = max(0, Int(from * Double(sampleRate)))
+        let end = min(samples.count, Int(to * Double(sampleRate)))
+        var best = end
         var bestRMS = Float.greatestFiniteMagnitude
         var i = start
-        while i + window <= samples.count {
+        while i + window <= end {
             let value = rms(samples[i..<(i + window)])
             if value < bestRMS {
                 bestRMS = value
@@ -348,5 +394,24 @@ final class TranscriptionController: ObservableObject {
             i += window / 2
         }
         return best
+    }
+
+    /// minSegmentSeconds〜maxSegmentSeconds の範囲で、息継ぎ程度の短い「間」を後ろから探す。
+    /// BGM があっても見つかるよう、無音しきい値か区間平均の pauseRelativeLevel 倍の大きい方を基準にする。
+    private func naturalPause(in samples: [Float]) -> Int? {
+        let window = Int(pauseWindowSeconds * Double(sampleRate))
+        let hop = window / 4
+        let lower = Int(minSegmentSeconds * Double(sampleRate))
+        let upper = min(samples.count - window, Int(maxSegmentSeconds * Double(sampleRate)) - window)
+        guard upper >= lower else { return nil }
+        let threshold = max(silenceRMS, rms(samples) * pauseRelativeLevel)
+        var i = upper
+        while i >= lower {
+            if rms(samples[i..<(i + window)]) < threshold {
+                return i + window / 2
+            }
+            i -= hop
+        }
+        return nil
     }
 }
