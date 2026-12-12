@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import WhisperKit
+import os
 
 struct TranscriptLine: Identifiable, Equatable {
     let id = UUID()
@@ -84,6 +85,8 @@ final class TranscriptionController: ObservableObject {
     @Published var errorMessage: String?
     /// まだ確定していない音声の長さ（秒）。大きいままなら処理が追いついていない
     @Published var backlogSeconds: Double = 0
+    /// 音は鳴っていたのに文字にならなかった区間の数（取りこぼしの目安）
+    @Published var droppedSegments = 0
     @Published var modelID: String {
         didSet { UserDefaults.standard.set(modelID, forKey: "modelID") }
     }
@@ -106,7 +109,7 @@ final class TranscriptionController: ObservableObject {
     private let softSegmentSeconds = 5.0     // これを超えたら息継ぎ程度の短い間でも確定
     private let minSegmentSeconds = 2.0      // これ以上 + 無音で確定
     private let silenceTailSeconds = 0.6     // 末尾がこの長さ無音なら区切りとみなす
-    private let pauseWindowSeconds = 0.25    // 息継ぎとみなす短い間の長さ
+    private let pauseWindowSeconds = 0.3     // 息継ぎとみなす短い間の長さ（短すぎると「っ」などで単語の途中を切る）
     private let pauseRelativeLevel: Float = 0.25  // 区間の平均音量の何割以下を「間」とみなすか
     private let silenceRMS: Float = 0.008    // 無音判定のしきい値
     private let minPartialSeconds = 1.0
@@ -133,6 +136,9 @@ final class TranscriptionController: ObservableObject {
     private var mixedPromptTokens: [Int]?
     private var lastPartialEnd: ContinuousClock.Instant?
     private var lastPartialDuration: Double = 0
+    /// 直前に確定した文。次の区間の文脈として Whisper に渡し、区切り目での読み落としを防ぐ
+    private var contextText = ""
+    private let log = Logger(subsystem: "ChromeTranscriber", category: "segments")
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "modelID")
@@ -159,6 +165,8 @@ final class TranscriptionController: ObservableObject {
             store.clear()
             partial = ""
             backlogSeconds = 0
+            droppedSegments = 0
+            contextText = ""
             lastPartialEnd = nil
             lastPartialDuration = 0
             let store = self.store
@@ -202,7 +210,7 @@ final class TranscriptionController: ObservableObject {
         let remainingStart = Date().addingTimeInterval(-Double(remaining.count) / Double(sampleRate))
         if Double(remaining.count) / Double(sampleRate) >= 0.5, rms(remaining) >= silenceRMS {
             status = "残りを文字起こし中…"
-            await commit(remaining, startedAt: remainingStart)
+            await commit(remaining, startedAt: remainingStart, reason: "stop")
         }
         partial = ""
         backlogSeconds = 0
@@ -212,6 +220,7 @@ final class TranscriptionController: ObservableObject {
 
     func clear() {
         lines.removeAll()
+        contextText = ""
         partial = ""
     }
 
@@ -308,7 +317,7 @@ final class TranscriptionController: ObservableObject {
         if seconds >= minSegmentSeconds && tailSilent {
             // はっきりした無音: 全部確定
             store.dropFirst(count)
-            await commit(all, startedAt: bufferStart)
+            await commit(all, startedAt: bufferStart, reason: "silence")
         } else if seconds >= maxSegmentSeconds {
             // 話し続けていて長くなった: 先頭 maxSegmentSeconds 以内の一番静かなところで区切る。
             // 処理が遅れてバッファが長くなっていても、1回に起こす長さを抑えて追いつく。
@@ -317,11 +326,11 @@ final class TranscriptionController: ObservableObject {
                 from: max(minSegmentSeconds, maxSegmentSeconds - 4),
                 to: maxSegmentSeconds)
             store.dropFirst(split)
-            await commit(Array(all.prefix(split)), startedAt: bufferStart)
+            await commit(Array(all.prefix(split)), startedAt: bufferStart, reason: "max")
         } else if seconds >= softSegmentSeconds, let split = naturalPause(in: all) {
             // 途切れない会話でも、息継ぎ程度の短い間があればそこで確定
             store.dropFirst(split)
-            await commit(Array(all.prefix(split)), startedAt: bufferStart)
+            await commit(Array(all.prefix(split)), startedAt: bufferStart, reason: "pause")
         } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceRMS {
             // 確定前の途中経過（グレー表示）
             let started = ContinuousClock.now
@@ -344,15 +353,26 @@ final class TranscriptionController: ObservableObject {
         Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
     }
 
-    private func commit(_ samples: [Float], startedAt: Date) async {
-        guard rms(samples) >= silenceRMS else {
+    private func commit(_ samples: [Float], startedAt: Date, reason: String) async {
+        let duration = String(format: "%.1f", Double(samples.count) / Double(sampleRate))
+        let loudness = rms(samples)
+        guard loudness >= silenceRMS else {
+            log.notice("skip silent segment \(duration, privacy: .public)s (\(reason, privacy: .public))")
             partial = ""
             return
         }
         let text = await transcribe(samples, allowRetry: true)
         partial = ""
         backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
-        guard !isHallucination(text) else { return }
+        let echoesContext = text.count >= 8 && contextText.contains(text)
+        if isHallucination(text) || echoesContext {
+            // 音は鳴っていたのに文字にならなかった（または文脈として渡した前の行をなぞっただけだった）
+            droppedSegments += 1
+            log.notice("DROPPED \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) text=\(text, privacy: .public)")
+            return
+        }
+        log.notice("commit \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) \(text, privacy: .public)")
+        contextText = text
         lines.append(TranscriptLine(time: startedAt, text: text, translationTarget: translationTarget))
     }
 
@@ -363,19 +383,36 @@ final class TranscriptionController: ObservableObject {
         return false
     }
 
-    /// 1回目の結果が空（Whisper が「無音」と判断して区間ごと捨てた）なのに音が鳴っていた場合、
-    /// 言語自動判定で起こし直す。日本語固定のまま英語を聞かせると、
-    /// 自信のなさから区間全体が無音扱いになり「英語が入るとスキップされる」原因になる。
+    /// 1回目の結果が空（Whisper が「無音」「自信がない」と判断して区間ごと捨てた）なのに音が鳴っていた場合、
+    /// 判定をゆるめて起こし直す。区間の頭が言葉の途中から始まると最初の1文字の自信が低くなり、
+    /// WhisperKit は firstTokenLogProbThreshold で区間全体を空にしてしまうため、それも外す。
+    /// 日本語＋英語・自動判定では、日本語固定で英語が空振りすることもあるので言語自動判定で起こし直す。
     private func transcribe(_ samples: [Float], allowRetry: Bool) async -> String {
         guard whisper != nil else { return "" }
-        let first = await runWhisper(samples, options: decodingOptions(for: languageMode))
-        guard allowRetry, languageMode == .mixed || languageMode == .auto, isHallucination(first) else { return first }
+        var options = decodingOptions(for: languageMode)
+        if allowRetry { options.promptTokens = promptTokens(base: options.promptTokens) }
+        let first = await runWhisper(samples, options: options)
+        guard allowRetry, isHallucination(first) else { return first }
 
-        var retry = decodingOptions(for: .auto)
-        // 再試行では「無音なら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
+        var retry = decodingOptions(for: languageMode == .mixed ? .auto : languageMode)
+        retry.promptTokens = promptTokens(base: retry.promptTokens)
+        // 再試行では「無音・自信なしなら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
         retry.noSpeechThreshold = 0.8
+        retry.firstTokenLogProbThreshold = nil
         let second = await runWhisper(samples, options: retry)
-        return isHallucination(second) ? first : second
+        let secondFailed = isHallucination(second)
+        let mode = languageMode.rawValue
+        let outcome = secondFailed ? "still empty" : second
+        log.notice("retry (\(mode, privacy: .public)): \(outcome, privacy: .public)")
+        return secondFailed ? first : second
+    }
+
+    /// 直前に確定した文（末尾の最大60文字）を Whisper の「前の文脈」として渡すトークン列を作る
+    private func promptTokens(base: [Int]?) -> [Int]? {
+        guard !contextText.isEmpty, let tokenizer = whisper?.tokenizer else { return base }
+        let context = tokenizer.encode(text: " " + String(contextText.suffix(60)))
+            .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+        return (base ?? []) + context
     }
 
     private func decodingOptions(for mode: LanguageMode) -> DecodingOptions {

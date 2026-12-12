@@ -67,11 +67,17 @@ open build/ChromeTranscriber.app
 `Sources/ChromeTranscriber/TranscriptionController.swift` の先頭付近で変えられます。
 
 - `maxSegmentSeconds`（10秒）: 話し続けているときに強制的に区切る長さ
-- `softSegmentSeconds`（5秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.25秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
+- `softSegmentSeconds`（5秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.3秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
 - `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
 - `language`（"ja"）: 「日本語＋英語」「日本語のみ」モードで使う主言語
 - 翻訳先の言語: `Sources/ChromeTranscriber/LiveTranslation.swift` の `TranslationTarget` で追加・削除できます
 - `mixedPrompt`: 「日本語＋英語」モードで Whisper に渡す例文。英語をそのまま書く文体だと教えるためのもの
+
+取りこぼしを調べるときは、フッターの「空振り N 区間」を見るか、ターミナルで次を実行すると区間ごとの結果が見られます。
+
+```
+log stream --predicate 'subsystem == "ChromeTranscriber"'
+```
 
 ## 構成
 

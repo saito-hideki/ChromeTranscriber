@@ -67,11 +67,17 @@ Pick a target language from the translation menu (翻訳なし = no translation,
 These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionController.swift`.
 
 - `maxSegmentSeconds` (10 seconds): length at which speech is force-split when someone keeps talking
-- `softSegmentSeconds` (5 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.25 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
+- `softSegmentSeconds` (5 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.3 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
 - `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
 - `mixedPrompt`: example text given to Whisper in "Japanese + English" mode to show that English should be kept as is
+
+To investigate missed speech, check the "空振り N 区間" (missed segments) count in the footer, or run this in Terminal to see the result of each segment:
+
+```
+log stream --predicate 'subsystem == "ChromeTranscriber"'
+```
 
 ## Project layout
 

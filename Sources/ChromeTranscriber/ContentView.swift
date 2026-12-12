@@ -184,6 +184,12 @@ struct ContentView: View {
             Text("\(controller.lines.count) 行")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if controller.droppedSegments > 0 {
+                Text("空振り \(controller.droppedSegments) 区間")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("音は鳴っていたのに文字にならなかった区間の数です。詳しくはターミナルで log stream --predicate 'subsystem == \"ChromeTranscriber\"' を実行すると見られます。")
+            }
             Text(AppVersion.display)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)
