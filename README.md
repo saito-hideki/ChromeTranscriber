@@ -54,6 +54,15 @@ Pick the language mode from the menu next to the model picker.
 | 日本語のみ (Japanese only) | Fixes the language to Japanese (the previous behavior) |
 | 英語のみ (English only) | Fixes the language to English. For English videos; Japanese speech may be translated into English or skipped |
 
+## Display format
+
+Switch between the two formats at the top right of the window. You can switch at any time, and text already transcribed is reformatted too. Copy and Save use the format currently shown.
+
+| Format | Behavior |
+|---|---|
+| 時系列 (Timeline, default) | One entry per finalized line, with timestamps |
+| 段落 (Paragraphs) | No timestamps. Lines are joined into paragraphs, split at long pauses, at topic-changing phrases, or at a sentence end once the paragraph is long enough. Translations are also shown per paragraph |
+
 ## Translation
 
 Pick a target language from the translation menu (翻訳なし = no translation, Japanese, English, Chinese (Simplified), Korean, French, German, Spanish). Each finalized line is translated and shown in gray under the original. Copy and Save include the translation on the line after the original.
@@ -71,7 +80,10 @@ These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionCon
 - `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
+- Paragraph splitting: pause lengths, paragraph lengths and topic-changing phrases are at the top of `ParagraphGrouping` in `Sources/ChromeTranscriber/ParagraphGrouping.swift`
 - `mixedPrompt`: example text given to Whisper in "Japanese + English" mode to show that English should be kept as is
+- `japanesePrompt` / `englishPrompt`: example text given to Whisper in the "Japanese only" / "English only" modes to encourage punctuation
+- Punctuation repair: `Sources/ChromeTranscriber/Punctuation.swift` fills in Japanese 「、」「。」 that Whisper left out (spaces used in place of punctuation, and sentence endings such as 「です」)
 
 To investigate missed speech, check the "空振り N 区間" (missed segments) count in the footer, or run this in Terminal to see the result of each segment:
 
@@ -88,6 +100,8 @@ Sources/ChromeTranscriber/
   ContentView.swift                   UI
   AudioCapture.swift                  Chrome audio capture and 16 kHz conversion
   TranscriptionController.swift       Segmentation and transcription
+  ParagraphGrouping.swift             Groups lines into paragraphs
+  Punctuation.swift                   Fills in missing Japanese punctuation
   LiveTranslation.swift               On-device translation (macOS 15+)
 Resources/Info.plist                  Settings for the .app
 build_app.sh                          Script that builds the .app

@@ -7,6 +7,9 @@ struct TranscriptLine: Identifiable, Equatable {
     let id = UUID()
     let time: Date
     let text: String
+    /// 前後の無音を除いて、実際に声（音）が鳴っていた範囲。段落の区切りの判定に使う
+    let speechStart: Date
+    let speechEnd: Date
     /// 確定した時点の翻訳先（翻訳なしなら .none）
     var translationTarget: TranslationTarget = .none
     /// 訳文。nil は未翻訳、空文字は「訳さない／訳せなかった」
@@ -76,7 +79,11 @@ final class TranscriptionController: ObservableObject {
         ModelOption(id: "openai_whisper-base", label: "軽量 (base / 約80MB)"),
     ]
 
-    @Published var lines: [TranscriptLine] = []
+    @Published var lines: [TranscriptLine] = [] {
+        didSet { paragraphs = ParagraphGrouping.paragraphs(from: lines) }
+    }
+    /// lines を段落にまとめたもの（段落表示用）
+    @Published private(set) var paragraphs: [TranscriptParagraph] = []
     @Published var partial: String = ""
     @Published var status: String = "停止中"
     @Published var isRunning = false
@@ -96,6 +103,9 @@ final class TranscriptionController: ObservableObject {
     @Published var translationTarget: TranslationTarget {
         didSet { UserDefaults.standard.set(translationTarget.rawValue, forKey: "translationTarget") }
     }
+    @Published var displayMode: DisplayMode {
+        didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode") }
+    }
 
     // 調整用パラメータ
     private let sampleRate = 16_000
@@ -104,6 +114,9 @@ final class TranscriptionController: ObservableObject {
     /// 日本語＋英語モードで Whisper に渡す「直前の文脈」。
     /// 英単語・英文をカタカナ化したり読み飛ばしたりせず、そのまま書く文体だと教える。
     private let mixedPrompt = "今日はmeetingで新しいAPIのdesignについて話します。So, let's get started. では始めましょう。"
+    /// 日本語のみ・英語のみモードで渡す例文。句読点を付ける文体だと教える。
+    private let japanesePrompt = "はい、それでは始めます。今日は、新しい機能について、順番に説明します。準備はいいですか？"
+    private let englishPrompt = "Okay, let's get started. Today, we'll look at a few new features, one by one. Are you ready?"
     private let tickInterval: Duration = .milliseconds(250)  // 区切りの検出間隔（途中経過の更新間隔とは別）
     private let maxSegmentSeconds = 10.0     // これより長くなったら強制的に確定
     private let softSegmentSeconds = 5.0     // これを超えたら息継ぎ程度の短い間でも確定
@@ -133,7 +146,8 @@ final class TranscriptionController: ObservableObject {
     private let capture = AudioCapture()
     private let store = SampleStore()
     private var loopTask: Task<Void, Never>?
-    private var mixedPromptTokens: [Int]?
+    /// 言語モードごとの例文をトークンにしたもの（自動判定は言語が決まらないので無し）
+    private var stylePromptTokens: [LanguageMode: [Int]] = [:]
     private var lastPartialEnd: ContinuousClock.Instant?
     private var lastPartialDuration: Double = 0
     /// 直前に確定した文。次の区間の文脈として Whisper に渡し、区切り目での読み落としを防ぐ
@@ -144,6 +158,7 @@ final class TranscriptionController: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: "modelID")
         modelID = Self.models.contains(where: { $0.id == saved }) ? saved! : Self.models[0].id
         languageMode = LanguageMode(rawValue: UserDefaults.standard.string(forKey: "languageMode") ?? "") ?? .mixed
+        displayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "displayMode") ?? "") ?? .timeline
         let savedTarget = TranslationTarget(rawValue: UserDefaults.standard.string(forKey: "translationTarget") ?? "") ?? .none
         translationTarget = TranslationTarget.isSupported ? savedTarget : .none
     }
@@ -224,7 +239,21 @@ final class TranscriptionController: ObservableObject {
         partial = ""
     }
 
+    /// コピー・保存する文字列。画面の表示形式に合わせる
     var fullText: String {
+        switch displayMode {
+        case .timeline: return timelineText
+        case .paragraph: return paragraphText
+        }
+    }
+
+    private var paragraphText: String {
+        paragraphs.map { paragraph in
+            [paragraph.text, paragraph.translation].compactMap { $0 }.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
+
+    private var timelineText: String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         return lines.map { line in
@@ -286,13 +315,26 @@ final class TranscriptionController: ObservableObject {
         defer { isLoadingModel = false }
         status = "モデルを準備中…（初回はダウンロードに数分かかります）"
         whisper = nil
-        mixedPromptTokens = nil
+        stylePromptTokens = [:]
         let pipe = try await WhisperKit(WhisperKitConfig(model: modelID))
         whisper = pipe
         loadedModelID = modelID
         if let tokenizer = pipe.tokenizer {
-            mixedPromptTokens = tokenizer.encode(text: " " + mixedPrompt)
-                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            for mode in LanguageMode.allCases {
+                guard let prompt = stylePrompt(for: mode) else { continue }
+                stylePromptTokens[mode] = tokenizer.encode(text: " " + prompt)
+                    .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            }
+        }
+    }
+
+    /// 文体（句読点・英語の書き方）を教えるために Whisper に渡す例文
+    private func stylePrompt(for mode: LanguageMode) -> String? {
+        switch mode {
+        case .mixed: return mixedPrompt
+        case .japanese: return japanesePrompt
+        case .english: return englishPrompt
+        case .auto: return nil
         }
     }
 
@@ -361,7 +403,7 @@ final class TranscriptionController: ObservableObject {
             partial = ""
             return
         }
-        let text = await transcribe(samples, allowRetry: true)
+        var text = await transcribe(samples, allowRetry: true)
         partial = ""
         backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
         let echoesContext = text.count >= 8 && contextText.contains(text)
@@ -371,15 +413,24 @@ final class TranscriptionController: ObservableObject {
             log.notice("DROPPED \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) text=\(text, privacy: .public)")
             return
         }
+        // 話の途中で強制的に区切ったときは文末とは限らないので、句点を補わない
+        if reason != "max" { text = Punctuation.closeSentence(text) }
         log.notice("commit \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) \(text, privacy: .public)")
         contextText = text
-        lines.append(TranscriptLine(time: startedAt, text: text, translationTarget: translationTarget))
+        let speech = speechRange(in: samples)
+        lines.append(TranscriptLine(
+            time: startedAt,
+            text: text,
+            speechStart: startedAt.addingTimeInterval(Double(speech.lowerBound) / Double(sampleRate)),
+            speechEnd: startedAt.addingTimeInterval(Double(speech.upperBound) / Double(sampleRate)),
+            translationTarget: translationTarget))
     }
 
     private func isHallucination(_ text: String) -> Bool {
         if text.isEmpty || hallucinations.contains(text) { return true }
         // プロンプトをそのまま繰り返しただけの出力も捨てる
-        if languageMode == .mixed, text.count >= 10, mixedPrompt.contains(text) || text.contains(mixedPrompt) { return true }
+        if text.count >= 10, let prompt = stylePrompt(for: languageMode),
+           prompt.contains(text) || text.contains(prompt) { return true }
         return false
     }
 
@@ -395,7 +446,8 @@ final class TranscriptionController: ObservableObject {
         guard allowRetry, isHallucination(first) else { return first }
 
         var retry = decodingOptions(for: languageMode == .mixed ? .auto : languageMode)
-        retry.promptTokens = promptTokens(base: retry.promptTokens)
+        // 例文が原因で空になることもあるので、再試行では直前の文だけを渡す
+        retry.promptTokens = promptTokens(base: nil)
         // 再試行では「無音・自信なしなら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
         retry.noSpeechThreshold = 0.8
         retry.firstTokenLogProbThreshold = nil
@@ -422,6 +474,7 @@ final class TranscriptionController: ObservableObject {
         options.usePrefillPrompt = true
         options.skipSpecialTokens = true
         options.withoutTimestamps = true
+        options.promptTokens = stylePromptTokens[mode]
         switch mode {
         case .japanese:
             options.language = language
@@ -429,7 +482,6 @@ final class TranscriptionController: ObservableObject {
         case .mixed:
             options.language = language
             options.detectLanguage = false
-            options.promptTokens = mixedPromptTokens
         case .english:
             options.language = englishLanguage
             options.detectLanguage = false
@@ -444,8 +496,9 @@ final class TranscriptionController: ObservableObject {
         guard let whisper else { return "" }
         do {
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
-            return results.map(\.text).joined()
+            let text = results.map(\.text).joined()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            return Punctuation.replaceSpaces(in: text)
         } catch {
             errorMessage = "文字起こしエラー: \(error.localizedDescription)"
             return ""
@@ -459,6 +512,16 @@ final class TranscriptionController: ObservableObject {
         var sum: Float = 0
         for s in samples { sum += s * s }
         return (sum / Float(samples.count)).squareRoot()
+    }
+
+    /// 前後の無音を除いた範囲を返す（0.1秒単位）。全体が無音しきい値未満なら全範囲
+    private func speechRange(in samples: [Float]) -> Range<Int> {
+        let window = sampleRate / 10
+        let loud = stride(from: 0, to: samples.count, by: window).filter {
+            rms(samples[$0..<min($0 + window, samples.count)]) >= silenceRMS
+        }
+        guard let first = loud.first, let last = loud.last else { return 0..<samples.count }
+        return first..<min(last + window, samples.count)
     }
 
     /// from〜to 秒の範囲で、0.1秒窓の音量が最小になる位置を返す

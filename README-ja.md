@@ -54,6 +54,15 @@ open build/ChromeTranscriber.app
 | 日本語のみ | 日本語に固定する（従来の動作） |
 | 英語のみ | 英語に固定する。英語の動画向け。日本語の発話は英訳されたりスキップされたりすることがある |
 
+## 表示形式
+
+ウインドウ右上で切り替えます。いつでも切り替えられ、すでに起こした分にも反映されます。コピーと保存も、表示中の形式になります。
+
+| 形式 | 動作 |
+|---|---|
+| 時系列（既定） | 確定した行ごとに時刻を付けて並べる |
+| 段落 | 時刻を付けず、行をつなげて段落にまとめる。長い間、話題が変わる言葉、ある程度長くなった後の文末で段落を変える。訳文も段落ごとに表示する |
+
 ## 翻訳
 
 翻訳メニューで翻訳先を選びます（翻訳なし／日本語／英語／中国語（簡体）／韓国語／フランス語／ドイツ語／スペイン語）。確定した行ごとに翻訳し、原文の下にグレーで表示します。コピーと保存では原文の次の行に訳文が入ります。
@@ -71,7 +80,10 @@ open build/ChromeTranscriber.app
 - `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
 - `language`（"ja"）: 「日本語＋英語」「日本語のみ」モードで使う主言語
 - 翻訳先の言語: `Sources/ChromeTranscriber/LiveTranslation.swift` の `TranslationTarget` で追加・削除できます
+- 段落の区切り方: `Sources/ChromeTranscriber/ParagraphGrouping.swift` の `ParagraphGrouping` の先頭で、間の長さ・段落の長さ・話題が変わる言葉を変えられます
 - `mixedPrompt`: 「日本語＋英語」モードで Whisper に渡す例文。英語をそのまま書く文体だと教えるためのもの
+- `japanesePrompt`／`englishPrompt`: 「日本語のみ」「英語のみ」モードで Whisper に渡す例文。句読点を付ける文体だと教えるためのもの
+- 句読点の補完: `Sources/ChromeTranscriber/Punctuation.swift` で、Whisper が省いた「、」「。」を補います（句読点代わりの空白、「です」などの文末）
 
 取りこぼしを調べるときは、フッターの「空振り N 区間」を見るか、ターミナルで次を実行すると区間ごとの結果が見られます。
 
@@ -88,6 +100,8 @@ Sources/ChromeTranscriber/
   ContentView.swift                   画面
   AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
   TranscriptionController.swift       区切り判定と文字起こし
+  ParagraphGrouping.swift             行を段落にまとめる処理
+  Punctuation.swift                   日本語の句読点を補う処理
   LiveTranslation.swift               オンデバイス翻訳（macOS 15 以降）
 Resources/Info.plist                  .app 用の設定
 build_app.sh                          .app を作るスクリプト

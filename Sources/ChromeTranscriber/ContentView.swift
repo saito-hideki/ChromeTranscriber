@@ -97,6 +97,15 @@ struct ContentView: View {
                     LevelMeter(level: controller.level)
                         .frame(width: 100, height: 6)
                 }
+                Picker("表示形式", selection: $controller.displayMode) {
+                    ForEach(DisplayMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("時系列: 確定した行ごとに時刻を付けて表示します。段落: 時刻を付けず、話の間や文脈の切れ目でまとめます。コピーと保存も同じ形式になります。")
             }
 
             if let error = controller.errorMessage {
@@ -123,37 +132,38 @@ struct ContentView: View {
                             .padding(.top, 20)
                     }
 
-                    ForEach(controller.lines) { line in
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(Self.timeFormatter.string(from: line.time))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(line.text)
-                                    .font(.body)
-                                    .textSelection(.enabled)
-                                if let translation = line.translation, !translation.isEmpty {
-                                    Text(translation)
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                } else if line.translation == nil, line.translationTarget != .none {
-                                    Text("翻訳中…")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
+                    switch controller.displayMode {
+                    case .timeline:
+                        ForEach(controller.lines) { line in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(Self.timeFormatter.string(from: line.time))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                TranscriptEntry(
+                                    text: line.text,
+                                    translation: line.translation,
+                                    isTranslating: line.translation == nil && line.translationTarget != .none)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .id(line.id)
+                    case .paragraph:
+                        ForEach(controller.paragraphs) { paragraph in
+                            TranscriptEntry(
+                                text: paragraph.text,
+                                translation: paragraph.translation,
+                                isTranslating: paragraph.isTranslating)
+                                .lineSpacing(4)
+                                .padding(.bottom, 8)
+                        }
                     }
 
                     if !controller.partial.isEmpty {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text("…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 52, alignment: .leading)
+                            if controller.displayMode == .timeline {
+                                Text("…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 52, alignment: .leading)
+                            }
                             Text(controller.partial)
                                 .foregroundStyle(.secondary)
                                 .italic()
@@ -171,6 +181,9 @@ struct ContentView: View {
             .onChange(of: controller.partial) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
+            .onChange(of: controller.displayMode) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
             .onChange(of: controller.lines.last?.translation) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
@@ -181,7 +194,9 @@ struct ContentView: View {
 
     private var footer: some View {
         HStack {
-            Text("\(controller.lines.count) 行")
+            Text(controller.displayMode == .timeline
+                 ? "\(controller.lines.count) 行"
+                 : "\(controller.paragraphs.count) 段落")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if controller.droppedSegments > 0 {
@@ -213,6 +228,33 @@ struct ContentView: View {
                 window.level = alwaysOnTop ? .floating : .normal
             }
         }
+    }
+}
+
+/// 原文と、その下に添える訳文
+struct TranscriptEntry: View {
+    let text: String
+    let translation: String?
+    let isTranslating: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.body)
+                .textSelection(.enabled)
+            if let translation, !translation.isEmpty {
+                Text(translation)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if isTranslating {
+                Text("翻訳中…")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
