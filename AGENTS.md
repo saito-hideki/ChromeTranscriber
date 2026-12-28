@@ -13,11 +13,11 @@ Before any review or development task:
 
 ## Project Overview
 
-ChromeTranscriber is a macOS (Apple Silicon) app written in Swift. It captures only Google Chrome's audio with ScreenCaptureKit and transcribes it locally with WhisperKit in near real time. Finalized lines can be translated on-device with Apple's Translation framework (macOS 15+).
+ChromeTranscriber is a macOS (Apple Silicon) app written in Swift. It captures only Google Chrome's audio with ScreenCaptureKit and transcribes it locally with WhisperKit (or, experimentally, Cohere Transcribe 2.0 through FluidAudio) in near real time. Finalized lines can be translated on-device with Apple's Translation framework (macOS 15+).
 
 - Swift tools version 5.9, platform macOS 14+
 - Single executable target `ChromeTranscriber` (`Sources/ChromeTranscriber/`)
-- Only dependency: WhisperKit (`argmax-oss-swift`)
+- Dependencies: WhisperKit (`argmax-oss-swift`) and FluidAudio
 - No test target exists yet
 
 ## CRITICAL: Privacy and Licensing Requirements
@@ -43,6 +43,7 @@ ChromeTranscriber is a macOS (Apple Silicon) app written in Swift. It captures o
 | `ContentView.swift` | SwiftUI UI, including `LevelMeter` |
 | `AudioCapture.swift` | ScreenCaptureKit capture of Chrome audio, conversion to 16 kHz mono |
 | `TranscriptionController.swift` | Segmentation, WhisperKit transcription, language modes, model options, transcript state |
+| `CohereTranscriber.swift` | Loads and runs Cohere Transcribe 2.0 through FluidAudio |
 | `LiveTranslation.swift` | On-device translation and `TranslationTarget` (listed in the README) |
 
 Threading rules:

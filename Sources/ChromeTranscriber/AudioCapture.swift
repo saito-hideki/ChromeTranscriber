@@ -121,6 +121,8 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         if converter == nil || converterInputFormat != inputFormat {
             converter = AVAudioConverter(from: inputFormat, to: outputFormat)
+            // Mix both channels. By default only remapping happens, which can lose audio panned to one side.
+            converter?.downmix = true
             converterInputFormat = inputFormat
         }
         guard let converter else { return nil }

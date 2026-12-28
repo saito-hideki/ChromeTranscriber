@@ -5,7 +5,7 @@
 Google Chrome で再生中の動画の音声を、Mac 上でほぼリアルタイムに日本語で文字起こしするアプリです。
 
 - **音声の取り込み**: ScreenCaptureKit で Chrome の音声だけを取得（BlackHole などの仮想デバイスは不要。他のアプリの音は入りません）
-- **文字起こし**: WhisperKit（Apple Silicon 向けに最適化された Whisper）をローカルで実行。無料で、音声は外部に送られません
+- **文字起こし**: WhisperKit（Apple Silicon 向けに最適化された Whisper）、または試験的に Cohere Transcribe 2.0 をローカルで実行。無料で、音声は外部に送られません
 - **表示**: 数秒ごとに確定した文をタイムスタンプ付きで追加し、確定前の途中経過をグレーで表示
 - **その他**: コピー、テキスト保存（⌘S）、最前面表示、開始/停止（⌘Space）
 
@@ -38,8 +38,11 @@ open build/ChromeTranscriber.app
 
 | モデル | 特徴 |
 |---|---|
-| 高精度 (large-v3 / 約630MB) | 日本語の精度が最も高い。M1 以降なら概ねリアルタイムで追従 |
+| 高精度 (large-v3 turbo / 約630MB) | 既定。large-v3 turbo の圧縮版。M1 以降なら概ねリアルタイムで追従 |
 | 高精度・非圧縮 (large-v3 turbo) | 圧縮なし版。サイズは大きいが、Mac では速度・精度ともに良好 |
+| 高精度・低速 (large-v3 / 約950MB) | turbo ではない本来の large-v3。かなり遅くなるので、遅れの警告が出る場合は turbo に戻す |
+| 試験的 (Cohere 2.0 / 約4GB) | Cohere Transcribe 2.0。開発元の測定では、日本語の誤りが large-v3 の約半分。ダウンロードが大きく、メモリも多く使う |
+| 試験的・軽量 (Cohere 2.0 Nano / 約0.5GB) | 上の小型・高速版。言語が混ざる話には弱い |
 | 標準 (small) | 軽くて速い。精度はやや落ちる |
 | 軽量 (base) | 古めの Mac やバッテリー節約向け |
 
@@ -75,9 +78,9 @@ open build/ChromeTranscriber.app
 
 `Sources/ChromeTranscriber/TranscriptionController.swift` の先頭付近で変えられます。
 
-- `maxSegmentSeconds`（10秒）: 話し続けているときに強制的に区切る長さ
-- `softSegmentSeconds`（5秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.3秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
-- `silenceRMS`（0.008）: 無音判定のしきい値。BGM が大きい動画で区切られにくい場合は上げる
+- `maxSegmentSeconds`（15秒）: 話し続けているときに強制的に区切る長さ
+- `softSegmentSeconds`（8秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.3秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
+- `silenceRMS`（0.008）: 無音判定のしきい値の上限。音量の小さい動画では、最近の声の大きさの `silenceRelativeLevel`（15%）まで自動で下がる（下限は `minSilenceRMS` の 0.002）。BGM が大きい動画で区切られにくい場合は上げる
 - `language`（"ja"）: 「日本語＋英語」「日本語のみ」モードで使う主言語
 - 翻訳先の言語: `Sources/ChromeTranscriber/LiveTranslation.swift` の `TranslationTarget` で追加・削除できます
 - 段落の区切り方: `Sources/ChromeTranscriber/ParagraphGrouping.swift` の `ParagraphGrouping` の先頭で、間の長さ・段落の長さ・話題が変わる言葉を変えられます
@@ -94,16 +97,18 @@ log stream --predicate 'subsystem == "ChromeTranscriber"'
 ## 構成
 
 ```
-Package.swift                         依存関係（WhisperKit）
+Package.swift                         依存関係（WhisperKit、FluidAudio）
 Sources/ChromeTranscriber/
   ChromeTranscriberApp.swift          アプリ本体
   ContentView.swift                   画面
   AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
   TranscriptionController.swift       区切り判定と文字起こし
+  CohereTranscriber.swift             Cohere Transcribe 2.0（試験的）
   ParagraphGrouping.swift             行を段落にまとめる処理
   Punctuation.swift                   日本語の句読点を補う処理
   LiveTranslation.swift               オンデバイス翻訳（macOS 15 以降）
 Resources/Info.plist                  .app 用の設定
+Resources/AppIcon.icns                アプリのアイコン（元データは AppIcon.svg）
 build_app.sh                          .app を作るスクリプト
 ```
 

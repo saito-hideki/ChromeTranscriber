@@ -43,8 +43,13 @@ final class SampleStore: @unchecked Sendable {
 }
 
 struct ModelOption: Identifiable, Hashable {
+    enum Engine {
+        case whisper, cohere, cohereNano
+    }
+
     let id: String
     let label: String
+    var engine: Engine = .whisper
 }
 
 /// 文字起こしの言語モード
@@ -73,8 +78,11 @@ enum LanguageMode: String, CaseIterable, Identifiable {
 @MainActor
 final class TranscriptionController: ObservableObject {
     static let models: [ModelOption] = [
-        ModelOption(id: "openai_whisper-large-v3-v20240930_626MB", label: "高精度 (large-v3 / 約630MB)"),
+        ModelOption(id: "openai_whisper-large-v3-v20240930_626MB", label: "高精度 (large-v3 turbo / 約630MB)"),
         ModelOption(id: "openai_whisper-large-v3-v20240930_turbo", label: "高精度・非圧縮 (large-v3 turbo)"),
+        ModelOption(id: "openai_whisper-large-v3_947MB", label: "高精度・低速 (large-v3 / 約950MB)"),
+        ModelOption(id: "cohere-transcribe-2.0", label: "試験的 (Cohere 2.0 / 約4GB)", engine: .cohere),
+        ModelOption(id: "cohere-transcribe-2.0-nano", label: "試験的・軽量 (Cohere 2.0 Nano / 約0.5GB)", engine: .cohereNano),
         ModelOption(id: "openai_whisper-small", label: "標準 (small / 約250MB)"),
         ModelOption(id: "openai_whisper-base", label: "軽量 (base / 約80MB)"),
     ]
@@ -118,13 +126,16 @@ final class TranscriptionController: ObservableObject {
     private let japanesePrompt = "はい、それでは始めます。今日は、新しい機能について、順番に説明します。準備はいいですか？"
     private let englishPrompt = "Okay, let's get started. Today, we'll look at a few new features, one by one. Are you ready?"
     private let tickInterval: Duration = .milliseconds(250)  // 区切りの検出間隔（途中経過の更新間隔とは別）
-    private let maxSegmentSeconds = 10.0     // これより長くなったら強制的に確定
-    private let softSegmentSeconds = 5.0     // これを超えたら息継ぎ程度の短い間でも確定
+    private let maxSegmentSeconds = 15.0     // これより長くなったら強制的に確定
+    private let softSegmentSeconds = 8.0     // これを超えたら息継ぎ程度の短い間でも確定
     private let minSegmentSeconds = 2.0      // これ以上 + 無音で確定
     private let silenceTailSeconds = 0.6     // 末尾がこの長さ無音なら区切りとみなす
     private let pauseWindowSeconds = 0.3     // 息継ぎとみなす短い間の長さ（短すぎると「っ」などで単語の途中を切る）
     private let pauseRelativeLevel: Float = 0.25  // 区間の平均音量の何割以下を「間」とみなすか
-    private let silenceRMS: Float = 0.008    // 無音判定のしきい値
+    private let silenceRMS: Float = 0.008    // 無音判定のしきい値（上限）
+    private let minSilenceRMS: Float = 0.002 // 音量の小さい動画でも、しきい値をこれより下げない
+    private let silenceRelativeLevel: Float = 0.15     // 最近の声の大きさの何割以下を無音とみなすか
+    private let loudnessHalfLifeSeconds = 60.0         // 「最近の声の大きさ」が半分に下がるまでの時間
     private let minPartialSeconds = 1.0
     private let minPartialInterval = 1.0     // 途中経過を更新する最短間隔（秒）
     /// 未確定の音声がこれ以上たまったら「遅れている」と表示する
@@ -142,6 +153,7 @@ final class TranscriptionController: ObservableObject {
     ]
 
     private var whisper: WhisperKit?
+    private var cohere: CohereTranscriber?
     private var loadedModelID: String?
     private let capture = AudioCapture()
     private let store = SampleStore()
@@ -150,6 +162,9 @@ final class TranscriptionController: ObservableObject {
     private var stylePromptTokens: [LanguageMode: [Int]] = [:]
     private var lastPartialEnd: ContinuousClock.Instant?
     private var lastPartialDuration: Double = 0
+    /// Recent peak loudness (RMS), decaying over time. Lets quiet videos use a lower silence threshold.
+    private var recentLoudness: Float = 0
+    private var lastLoudnessUpdate: ContinuousClock.Instant?
     /// 直前に確定した文。次の区間の文脈として Whisper に渡し、区切り目での読み落としを防ぐ
     private var contextText = ""
     private let log = Logger(subsystem: "ChromeTranscriber", category: "segments")
@@ -184,6 +199,8 @@ final class TranscriptionController: ObservableObject {
             contextText = ""
             lastPartialEnd = nil
             lastPartialDuration = 0
+            recentLoudness = 0
+            lastLoudnessUpdate = nil
             let store = self.store
             capture.onSamples = { samples in store.append(samples) }
             capture.onError = { [weak self] error in
@@ -222,8 +239,9 @@ final class TranscriptionController: ObservableObject {
         // 残っている音声を確定させる
         let remaining = store.snapshot()
         store.clear()
+        updateLoudness(remaining)
         let remainingStart = Date().addingTimeInterval(-Double(remaining.count) / Double(sampleRate))
-        if Double(remaining.count) / Double(sampleRate) >= 0.5, rms(remaining) >= silenceRMS {
+        if Double(remaining.count) / Double(sampleRate) >= 0.5, rms(remaining) >= silenceThreshold {
             status = "残りを文字起こし中…"
             await commit(remaining, startedAt: remainingStart, reason: "stop")
         }
@@ -310,15 +328,25 @@ final class TranscriptionController: ObservableObject {
     // MARK: - モデル
 
     private func ensureModel() async throws {
-        if whisper != nil, loadedModelID == modelID { return }
+        if loadedModelID == modelID { return }
         isLoadingModel = true
         defer { isLoadingModel = false }
         status = "モデルを準備中…（初回はダウンロードに数分かかります）"
         whisper = nil
+        cohere = nil
+        loadedModelID = nil
         stylePromptTokens = [:]
+        switch Self.models.first(where: { $0.id == modelID })?.engine ?? .whisper {
+        case .cohere: cohere = try await CohereTranscriber.load(.transcribe2)
+        case .cohereNano: cohere = try await CohereTranscriber.load(.transcribe2Nano)
+        case .whisper: try await loadWhisper()
+        }
+        loadedModelID = modelID
+    }
+
+    private func loadWhisper() async throws {
         let pipe = try await WhisperKit(WhisperKitConfig(model: modelID))
         whisper = pipe
-        loadedModelID = modelID
         if let tokenizer = pipe.tokenizer {
             for mode in LanguageMode.allCases {
                 guard let prompt = stylePrompt(for: mode) else { continue }
@@ -350,11 +378,12 @@ final class TranscriptionController: ObservableObject {
         backlogSeconds = seconds
 
         guard seconds >= 0.5 else { return }
+        updateLoudness(all)
 
         // バッファ先頭の音声が鳴っていたおおよその時刻（行のタイムスタンプに使う）
         let bufferStart = Date().addingTimeInterval(-seconds)
         let tailCount = Int(silenceTailSeconds * Double(sampleRate))
-        let tailSilent = rms(all.suffix(tailCount)) < silenceRMS
+        let tailSilent = rms(all.suffix(tailCount)) < silenceThreshold
 
         if seconds >= minSegmentSeconds && tailSilent {
             // はっきりした無音: 全部確定
@@ -373,7 +402,7 @@ final class TranscriptionController: ObservableObject {
             // 途切れない会話でも、息継ぎ程度の短い間があればそこで確定
             store.dropFirst(split)
             await commit(Array(all.prefix(split)), startedAt: bufferStart, reason: "pause")
-        } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceRMS {
+        } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceThreshold {
             // 確定前の途中経過（グレー表示）
             let started = ContinuousClock.now
             let text = await transcribe(all, allowRetry: false)
@@ -398,7 +427,7 @@ final class TranscriptionController: ObservableObject {
     private func commit(_ samples: [Float], startedAt: Date, reason: String) async {
         let duration = String(format: "%.1f", Double(samples.count) / Double(sampleRate))
         let loudness = rms(samples)
-        guard loudness >= silenceRMS else {
+        guard loudness >= silenceThreshold else {
             log.notice("skip silent segment \(duration, privacy: .public)s (\(reason, privacy: .public))")
             partial = ""
             return
@@ -439,6 +468,9 @@ final class TranscriptionController: ObservableObject {
     /// WhisperKit は firstTokenLogProbThreshold で区間全体を空にしてしまうため、それも外す。
     /// 日本語＋英語・自動判定では、日本語固定で英語が空振りすることもあるので言語自動判定で起こし直す。
     private func transcribe(_ samples: [Float], allowRetry: Bool) async -> String {
+        if let cohere {
+            return await transcribe(samples, with: cohere, allowRetry: allowRetry)
+        }
         guard whisper != nil else { return "" }
         var options = decodingOptions(for: languageMode)
         if allowRetry { options.promptTokens = promptTokens(base: options.promptTokens) }
@@ -457,6 +489,28 @@ final class TranscriptionController: ObservableObject {
         let outcome = secondFailed ? "still empty" : second
         log.notice("retry (\(mode, privacy: .public)): \(outcome, privacy: .public)")
         return secondFailed ? first : second
+    }
+
+    /// Cohere takes no prompt or thresholds, so only the language is chosen here.
+    /// In mixed mode an empty result is retried with language detection, as with Whisper.
+    private func transcribe(_ samples: [Float], with cohere: CohereTranscriber, allowRetry: Bool) async -> String {
+        let code: String?
+        switch languageMode {
+        case .mixed, .japanese: code = language
+        case .english: code = englishLanguage
+        case .auto: code = nil
+        }
+        do {
+            let first = try await cohere.transcribe(samples, language: code)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard allowRetry, languageMode == .mixed, isHallucination(first) else { return first }
+            let second = try await cohere.transcribe(samples, language: nil)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return isHallucination(second) ? first : second
+        } catch {
+            errorMessage = "文字起こしエラー: \(error.localizedDescription)"
+            return ""
+        }
     }
 
     /// 直前に確定した文（末尾の最大60文字）を Whisper の「前の文脈」として渡すトークン列を作る
@@ -507,6 +561,24 @@ final class TranscriptionController: ObservableObject {
 
     // MARK: - 音声ユーティリティ
 
+    /// Silence threshold scaled to how loud the speech has been, so that quiet videos are not dropped as silence.
+    private var silenceThreshold: Float {
+        min(silenceRMS, max(minSilenceRMS, recentLoudness * silenceRelativeLevel))
+    }
+
+    private func updateLoudness(_ samples: [Float]) {
+        let now = ContinuousClock.now
+        if let lastLoudnessUpdate {
+            let elapsed = Self.seconds(now - lastLoudnessUpdate)
+            recentLoudness *= Float(pow(0.5, elapsed / loudnessHalfLifeSeconds))
+        }
+        lastLoudnessUpdate = now
+        let window = sampleRate / 4
+        for start in stride(from: 0, to: samples.count, by: window) {
+            recentLoudness = max(recentLoudness, rms(samples[start..<min(start + window, samples.count)]))
+        }
+    }
+
     private func rms<C: Collection>(_ samples: C) -> Float where C.Element == Float {
         guard !samples.isEmpty else { return 0 }
         var sum: Float = 0
@@ -518,7 +590,7 @@ final class TranscriptionController: ObservableObject {
     private func speechRange(in samples: [Float]) -> Range<Int> {
         let window = sampleRate / 10
         let loud = stride(from: 0, to: samples.count, by: window).filter {
-            rms(samples[$0..<min($0 + window, samples.count)]) >= silenceRMS
+            rms(samples[$0..<min($0 + window, samples.count)]) >= silenceThreshold
         }
         guard let first = loud.first, let last = loud.last else { return 0..<samples.count }
         return first..<min(last + window, samples.count)
@@ -551,7 +623,7 @@ final class TranscriptionController: ObservableObject {
         let lower = Int(minSegmentSeconds * Double(sampleRate))
         let upper = min(samples.count - window, Int(maxSegmentSeconds * Double(sampleRate)) - window)
         guard upper >= lower else { return nil }
-        let threshold = max(silenceRMS, rms(samples) * pauseRelativeLevel)
+        let threshold = max(silenceThreshold, rms(samples) * pauseRelativeLevel)
         var i = upper
         while i >= lower {
             if rms(samples[i..<(i + window)]) < threshold {

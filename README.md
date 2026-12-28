@@ -5,7 +5,7 @@ English | [日本語](README-ja.md)
 A Mac app that transcribes the audio of videos playing in Google Chrome into Japanese text in near real time.
 
 - **Audio capture**: Uses ScreenCaptureKit to capture only Chrome's audio (no virtual device such as BlackHole needed, and sound from other apps is not picked up)
-- **Transcription**: Runs WhisperKit (Whisper optimized for Apple Silicon) locally. It is free, and your audio is never sent anywhere
+- **Transcription**: Runs WhisperKit (Whisper optimized for Apple Silicon) or, experimentally, Cohere Transcribe 2.0 locally. It is free, and your audio is never sent anywhere
 - **Display**: Every few seconds, finalized sentences are appended with timestamps, while the in-progress text is shown in gray
 - **Other**: Copy, save as text (⌘S), always on top, start/stop (⌘Space)
 
@@ -38,8 +38,11 @@ The first build takes a few minutes to fetch dependencies. You can also open the
 
 | Model | Notes |
 |---|---|
-| High accuracy (large-v3 / about 630 MB) | Best Japanese accuracy. Keeps up in roughly real time on M1 or later |
+| High accuracy (large-v3 turbo / about 630 MB) | Default. Compressed large-v3 turbo. Keeps up in roughly real time on M1 or later |
 | High accuracy, uncompressed (large-v3 turbo) | Uncompressed version. Larger, but good speed and accuracy on a Mac |
+| High accuracy, slow (large-v3 / about 950 MB) | The original large-v3 rather than turbo. Noticeably slower; if a lag warning appears, go back to turbo |
+| Experimental (Cohere 2.0 / about 4 GB) | Cohere Transcribe 2.0. In the developer's own tests it makes about half as many errors in Japanese as large-v3. Needs a large download and plenty of memory |
+| Experimental, light (Cohere 2.0 Nano / about 0.5 GB) | Small and fast version of the above. Weaker when languages are mixed |
 | Standard (small) | Light and fast, with somewhat lower accuracy |
 | Lightweight (base) | For older Macs or saving battery |
 
@@ -75,9 +78,9 @@ Pick a target language from the translation menu (翻訳なし = no translation,
 
 These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionController.swift`.
 
-- `maxSegmentSeconds` (10 seconds): length at which speech is force-split when someone keeps talking
-- `softSegmentSeconds` (5 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.3 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
-- `silenceRMS` (0.008): threshold for detecting silence. Raise it if segments are rarely split on videos with loud background music
+- `maxSegmentSeconds` (15 seconds): length at which speech is force-split when someone keeps talking
+- `softSegmentSeconds` (8 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.3 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
+- `silenceRMS` (0.008): upper limit of the threshold for detecting silence. On quiet videos the threshold drops to `silenceRelativeLevel` (15%) of the recent speech level, but never below `minSilenceRMS` (0.002). Raise `silenceRMS` if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
 - Paragraph splitting: pause lengths, paragraph lengths and topic-changing phrases are at the top of `ParagraphGrouping` in `Sources/ChromeTranscriber/ParagraphGrouping.swift`
@@ -94,16 +97,18 @@ log stream --predicate 'subsystem == "ChromeTranscriber"'
 ## Project layout
 
 ```
-Package.swift                         Dependencies (WhisperKit)
+Package.swift                         Dependencies (WhisperKit, FluidAudio)
 Sources/ChromeTranscriber/
   ChromeTranscriberApp.swift          App entry point
   ContentView.swift                   UI
   AudioCapture.swift                  Chrome audio capture and 16 kHz conversion
   TranscriptionController.swift       Segmentation and transcription
+  CohereTranscriber.swift             Cohere Transcribe 2.0 (experimental)
   ParagraphGrouping.swift             Groups lines into paragraphs
   Punctuation.swift                   Fills in missing Japanese punctuation
   LiveTranslation.swift               On-device translation (macOS 15+)
 Resources/Info.plist                  Settings for the .app
+Resources/AppIcon.icns                App icon (source: AppIcon.svg)
 build_app.sh                          Script that builds the .app
 ```
 

@@ -14,6 +14,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/ChromeTranscriber" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 # ビルドID: git の短いコミットハッシュ（未コミットの変更があれば "-dirty" 付き）。
 # git が使えない／コミットが無いときはビルド日時を使う。

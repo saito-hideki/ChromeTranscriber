@@ -45,7 +45,7 @@ struct ContentView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 230)
+                .frame(maxWidth: 260)
                 .disabled(controller.isRunning || controller.isLoadingModel)
 
                 Picker("言語", selection: $controller.languageMode) {
