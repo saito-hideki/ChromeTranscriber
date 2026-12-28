@@ -64,10 +64,7 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 170)
-                .disabled(!TranslationTarget.isSupported)
-                .help(TranslationTarget.isSupported
-                      ? "確定した行を Mac 内で翻訳して、原文の下に表示します（外部には送信しません）。"
-                      : "翻訳には macOS 15 以降が必要です。")
+                .help("確定した行を Mac 内で翻訳して、原文の下に表示します（外部には送信しません）。")
 
                 Spacer()
 
@@ -89,6 +86,36 @@ struct ContentView: View {
                 .frame(maxWidth: 260)
                 .disabled(controller.isRunning || controller.isLoadingModel)
                 .help("確定した行を2つ目のモデルでも起こし、違う部分を時系列表示で行の下に示します。上と同じモデルを選んだときは比較しません。メモリと処理の負荷が増えます。")
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                Text("翻訳エンジン")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Picker("翻訳エンジン", selection: $controller.translationEngine) {
+                    ForEach(TranslationEngine.available) { engine in
+                        Text(engine.label).tag(engine)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 240)
+                .help("どれも Mac 内で翻訳します。PLaMo のモデルは初めて使うときにダウンロードします。PLaMo には独自のライセンス（PLaMo コミュニティライセンス）があります。")
+                if controller.translationEngine.plamoModel != nil {
+                    // Attribution required by the PLaMo Community License
+                    Link("Built with PLaMo", destination: TranslationEngine.plamoLicenseURL)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .help("PLaMo コミュニティライセンスを開きます。")
+                }
+                if let translationStatus = controller.translationStatus {
+                    ProgressView().controlSize(.small)
+                    Text(translationStatus)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Spacer()
             }
 

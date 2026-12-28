@@ -11,7 +11,7 @@ Google Chrome で再生中の動画の音声を、Mac 上でほぼリアルタ�
 
 ## 必要なもの
 
-- Apple Silicon の Mac、macOS 14 (Sonoma) 以降（翻訳は macOS 15 Sequoia 以降）
+- Apple Silicon の Mac、macOS 14 (Sonoma) 以降（Apple翻訳は macOS 15 Sequoia 以降。PLaMo での翻訳は macOS 14 でも使えます）
 - Xcode 16 以降（`xcode-select -p` が Xcode を指していること）
 
 ## ビルドと起動
@@ -79,9 +79,19 @@ open build/ChromeTranscriber.app
 
 翻訳メニューで翻訳先を選びます（翻訳なし／日本語／英語／中国語（簡体）／韓国語／フランス語／ドイツ語／スペイン語）。確定した行ごとに翻訳し、原文の下にグレーで表示します。コピーと保存では原文の次の行に訳文が入ります。
 
-- 翻訳は Apple のオンデバイス翻訳（Translation フレームワーク、macOS 15 以降）を使います。音声も文字も Mac の外には送りません。macOS 14 ではメニューが選べません。
-- 初めて使う言語の組み合わせでは、言語のダウンロード確認が表示されます。システム設定 › 一般 › 言語と地域 › 翻訳言語 からも管理できます。
-- すでに翻訳先と同じ言語の行は訳しません。翻訳先を選んだ後に確定した行から翻訳します。
+- 「翻訳エンジン」メニューで、何で翻訳するかを選びます。どれも Mac 内で動き、音声も文字も Mac の外には送りません。
+
+| エンジン | 特徴 |
+|---|---|
+| Apple翻訳（macOS 15 以降の既定） | Apple の Translation フレームワーク。macOS 14 では使えない |
+| PLaMo 3 2B（約1.8GB） | Preferred Networks の PLaMo 3 Translate を llama.cpp で GPU 上で動かす。速い。macOS 14 以降 |
+| PLaMo 3 8B（約5.3GB・高精度） | より大きく高精度な版。遅くなり、メモリも多く使う |
+
+- PLaMo には直前の2行も文脈として渡し、言葉づかいをそろえます。モデルは PLaMo で初めて翻訳するときに Hugging Face からダウンロードし、進み具合をメニューの横に表示します。途中でやめると、次は最初からダウンロードします。
+- PLaMo のモデルは `~/Library/Application Support/ChromeTranscriber/Models` に保存します。容量を空けたいときは、アプリを終了してからこの中の `.gguf` ファイルを削除してください。必要になればもう一度ダウンロードします。
+- PLaMo には独自のライセンスがあります。仕事で使う前に[ライセンス](#ライセンス)を確認してください。
+- Apple翻訳では、初めて使う言語の組み合わせでは、言語のダウンロード確認が表示されます。システム設定 › 一般 › 言語と地域 › 翻訳言語 からも管理できます。
+- すでに翻訳先と同じ言語の行は訳しません。翻訳先を選んだ後に確定した行から翻訳します。翻訳先を変えたときに翻訳待ちだった行は、訳さないままになります。
 
 ## 調整ポイント
 
@@ -107,7 +117,7 @@ log stream --predicate 'subsystem == "ChromeTranscriber"'
 ## 構成
 
 ```
-Package.swift                         依存関係（WhisperKit、FluidAudio）
+Package.swift                         依存関係（WhisperKit、FluidAudio、llama.cpp）
 Sources/ChromeTranscriber/
   ChromeTranscriberApp.swift          アプリ本体
   ContentView.swift                   画面
@@ -118,8 +128,10 @@ Sources/ChromeTranscriber/
   TextDiff.swift                      2つの結果の違いを調べる処理
   ParagraphGrouping.swift             行を段落にまとめる処理
   Punctuation.swift                   日本語の句読点を補う処理
-  LiveTranslation.swift               オンデバイス翻訳（macOS 15 以降）
+  LiveTranslation.swift               オンデバイス翻訳（エンジンと翻訳先の言語）
+  PlamoTranslator.swift               PLaMo 3 Translate（ダウンロードと llama.cpp での実行）
 Resources/Info.plist                  .app 用の設定
+Resources/PLaMo-LICENSE.txt           PLaMo コミュニティライセンス契約の写し
 Resources/AppIcon.icns                アプリのアイコン（元データは AppIcon.svg）
 build_app.sh                          .app を作るスクリプト
 ```
@@ -129,6 +141,16 @@ build_app.sh                          .app を作るスクリプト
 [MIT License](LICENSE) で公開しています。Copyright (c) 2026 Hideki Saito
 
 このアプリが利用しているサードパーティ製ソフトウェアのライセンスは [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) にまとめています。
+
+### PLaMo
+
+**Built with PLaMo**
+
+PLaMo 3 Translate のモデルには MIT License ではなく、PLaMo コミュニティライセンス契約が適用されます（[このリポジトリ内の写し](Resources/PLaMo-LICENSE.txt)、[原文](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/blob/main/LICENSE/ja)）。モデルを使うと、この契約に同意したことになります。2026年11月17日改定版の主な点は次のとおりです。正確な条件は契約の原文を確認してください。
+
+- 商業目的の利用（社内での利用も含む）には[事前の登録](https://forms.gle/mTL8tBLrMYXKNZD56)が必要です。利用者と関係会社の直近事業年度の収入または売上が10億円を超えないことも条件です（第3条）。
+- 訳文は、PLaMo を使ったと書かずに公表できます。ただし、書籍や論文などの長文の全部または実質的な部分として公表するときは、PLaMo を使ったことをその中に明示します（第5条）。
+- アプリに組み込むなどしてモデルを第三者に提供するときは、契約の写しの提供と「Built with PLaMo」の表示が必要です（第4条）。
 
 ## 商標について
 

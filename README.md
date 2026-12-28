@@ -11,7 +11,7 @@ A Mac app that transcribes the audio of videos playing in Google Chrome into Jap
 
 ## Requirements
 
-- An Apple Silicon Mac running macOS 14 (Sonoma) or later (translation requires macOS 15 Sequoia or later)
+- An Apple Silicon Mac running macOS 14 (Sonoma) or later (translation with Apple's engine requires macOS 15 Sequoia or later; PLaMo works on macOS 14 too)
 - Xcode 16 or later (`xcode-select -p` must point to Xcode)
 
 ## Build and run
@@ -79,9 +79,19 @@ Switch between the two formats at the top right of the window. You can switch at
 
 Pick a target language from the translation menu (翻訳なし = no translation, Japanese, English, Chinese (Simplified), Korean, French, German, Spanish). Each finalized line is translated and shown in gray under the original. Copy and Save include the translation on the line after the original.
 
-- Translation uses Apple's on-device Translation framework (macOS 15 or later). Audio and text never leave the Mac. On macOS 14 the menu is disabled.
-- The first time you use a language pair, macOS asks to download the language. You can also manage languages in System Settings › General › Language & Region › Translation Languages.
-- Lines that are already in the target language are not translated. Only lines finalized after you choose a target are translated.
+- Pick what translates from the 翻訳エンジン (Translation engine) menu. All engines run on the Mac, and audio and text never leave it.
+
+| Engine | Notes |
+|---|---|
+| Apple翻訳 (default on macOS 15 or later) | Apple's Translation framework. Not available on macOS 14 |
+| PLaMo 3 2B (about 1.8 GB) | PLaMo 3 Translate by Preferred Networks, run on the GPU with llama.cpp. Fast. macOS 14 or later |
+| PLaMo 3 8B (about 5.3 GB) | The larger, more accurate version. Slower and uses more memory |
+
+- PLaMo also gets the two lines before each line as context, so that wording stays consistent. The model is downloaded from Hugging Face the first time you translate with it, and the progress is shown next to the menu. Canceling a download starts it over the next time.
+- PLaMo models are stored in `~/Library/Application Support/ChromeTranscriber/Models`. To free the space, quit the app and delete the `.gguf` file there. It is downloaded again when needed.
+- PLaMo has its own license. See [License](#license) before using it for work.
+- With Apple's engine, the first time you use a language pair, macOS asks to download the language. You can also manage languages in System Settings › General › Language & Region › Translation Languages.
+- Lines that are already in the target language are not translated. Only lines finalized after you choose a target are translated. Lines still waiting when you change the target are left untranslated.
 
 ## Tuning
 
@@ -107,7 +117,7 @@ log stream --predicate 'subsystem == "ChromeTranscriber"'
 ## Project layout
 
 ```
-Package.swift                         Dependencies (WhisperKit, FluidAudio)
+Package.swift                         Dependencies (WhisperKit, FluidAudio, llama.cpp)
 Sources/ChromeTranscriber/
   ChromeTranscriberApp.swift          App entry point
   ContentView.swift                   UI
@@ -118,8 +128,10 @@ Sources/ChromeTranscriber/
   TextDiff.swift                      Finds where two results differ
   ParagraphGrouping.swift             Groups lines into paragraphs
   Punctuation.swift                   Fills in missing Japanese punctuation
-  LiveTranslation.swift               On-device translation (macOS 15+)
+  LiveTranslation.swift               On-device translation (engines and target languages)
+  PlamoTranslator.swift               PLaMo 3 Translate (download and llama.cpp)
 Resources/Info.plist                  Settings for the .app
+Resources/PLaMo-LICENSE.txt           PLaMo Community License Agreement (copy)
 Resources/AppIcon.icns                App icon (source: AppIcon.svg)
 build_app.sh                          Script that builds the .app
 ```
@@ -129,6 +141,16 @@ build_app.sh                          Script that builds the .app
 Released under the [MIT License](LICENSE). Copyright (c) 2026 Hideki Saito.
 
 Licenses for third-party software used by this app are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+
+### PLaMo
+
+**Built with PLaMo**
+
+The PLaMo 3 Translate models are not covered by the MIT License but by the PLaMo Community License Agreement ([copy in this repository](Resources/PLaMo-LICENSE.txt), [original](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/blob/main/LICENSE/en)). You accept it by using the models. The main points of the November 17, 2026 revision are below. The agreement itself is what counts.
+
+- Commercial use, which includes use inside a company, requires [prior registration](https://forms.gle/mTL8tBLrMYXKNZD56) and is allowed only while the most recent annual revenue of you and your affiliates is not over 1 billion yen (Article 3).
+- You may publish translations without saying that PLaMo made them. If they make up all or a substantial part of a book, paper or similar long publication, say in it that PLaMo was used (Article 5).
+- If you give the models to others, for example inside an app, you must pass on the agreement and show "Built with PLaMo" (Article 4).
 
 ## Trademarks
 

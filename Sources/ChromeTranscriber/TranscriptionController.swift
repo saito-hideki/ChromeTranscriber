@@ -126,8 +126,18 @@ final class TranscriptionController: ObservableObject {
         didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "languageMode") }
     }
     @Published var translationTarget: TranslationTarget {
-        didSet { UserDefaults.standard.set(translationTarget.rawValue, forKey: "translationTarget") }
+        didSet {
+            UserDefaults.standard.set(translationTarget.rawValue, forKey: "translationTarget")
+            if translationTarget != oldValue { skipWaitingTranslations(for: oldValue) }
+        }
     }
+    @Published var translationEngine: TranslationEngine {
+        didSet { UserDefaults.standard.set(translationEngine.rawValue, forKey: "translationEngine") }
+    }
+    /// Download or loading progress of the translation model. nil when there is nothing to show.
+    @Published private(set) var translationStatus: String?
+    /// The translation task that may change translationStatus
+    private var translationStatusOwner: UUID?
     @Published var displayMode: DisplayMode {
         didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode") }
     }
@@ -197,8 +207,10 @@ final class TranscriptionController: ObservableObject {
         comparisonModelID = Self.models.contains(where: { $0.id == savedComparison }) ? savedComparison! : ""
         languageMode = LanguageMode(rawValue: UserDefaults.standard.string(forKey: "languageMode") ?? "") ?? .mixed
         displayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "displayMode") ?? "") ?? .timeline
-        let savedTarget = TranslationTarget(rawValue: UserDefaults.standard.string(forKey: "translationTarget") ?? "") ?? .none
-        translationTarget = TranslationTarget.isSupported ? savedTarget : .none
+        translationTarget = TranslationTarget(rawValue: UserDefaults.standard.string(forKey: "translationTarget") ?? "") ?? .none
+        let engines = TranslationEngine.available
+        let savedEngine = TranslationEngine(rawValue: UserDefaults.standard.string(forKey: "translationEngine") ?? "")
+        translationEngine = engines.first { $0 == savedEngine } ?? engines[0]
     }
 
     // MARK: - 操作
@@ -326,9 +338,38 @@ final class TranscriptionController: ObservableObject {
         return lines.first { $0.translation == nil && $0.translationTarget == translationTarget }
     }
 
+    /// Lines still waiting for a target that is no longer selected would show "翻訳中…" forever
+    private func skipWaitingTranslations(for target: TranslationTarget) {
+        guard target != .none, lines.contains(where: { $0.translation == nil && $0.translationTarget == target }) else { return }
+        // Assigned once, because every change to `lines` regroups the paragraphs
+        lines = lines.map { line in
+            guard line.translation == nil, line.translationTarget == target else { return line }
+            var skipped = line
+            skipped.translation = ""
+            return skipped
+        }
+    }
+
     func setTranslation(_ text: String, for id: UUID) {
         guard let index = lines.firstIndex(where: { $0.id == id }) else { return }
         lines[index].translation = text
+    }
+
+    func beginTranslationStatus(_ text: String?, owner: UUID) {
+        translationStatusOwner = owner
+        translationStatus = text
+    }
+
+    /// Ignored when another task has taken over, or after endTranslationStatus
+    func updateTranslationStatus(_ text: String, owner: UUID) {
+        guard translationStatusOwner == owner else { return }
+        translationStatus = text
+    }
+
+    func endTranslationStatus(owner: UUID) {
+        guard translationStatusOwner == owner else { return }
+        translationStatusOwner = nil
+        translationStatus = nil
     }
 
     func copyAll() {

@@ -30,9 +30,12 @@ VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resour
 echo "==> バージョン: $VERSION (build $BUILD_ID)"
 
 # ライセンスとサードパーティのライセンス表示を同梱
-cp LICENSE THIRD_PARTY_NOTICES "$APP/Contents/Resources/"
+cp LICENSE THIRD_PARTY_NOTICES Resources/PLaMo-LICENSE.txt "$APP/Contents/Resources/"
 # 依存パッケージのリソースバンドルを同梱
 find "$BIN_DIR" -maxdepth 1 -name "*.bundle" -exec cp -R {} "$APP/Contents/Resources/" \;
+# Embed llama.framework, the only dynamically linked dependency (cp -R keeps its symlinks)
+mkdir -p "$APP/Contents/Frameworks"
+cp -R "$BIN_DIR/llama.framework" "$APP/Contents/Frameworks/"
 
 echo "==> 署名（ローカル用のアドホック署名）"
 codesign --force --deep --sign - "$APP"
