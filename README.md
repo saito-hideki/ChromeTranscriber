@@ -46,6 +46,15 @@ The first build takes a few minutes to fetch dependencies. You can also open the
 | Standard (small) | Light and fast, with somewhat lower accuracy |
 | Lightweight (base) | For older Macs or saving battery |
 
+## Comparing two models (experimental)
+
+Pick a second model from the "比較" (Compare) menu to transcribe each finalized line with it too, and see where the two results differ. The default is 比較なし (off). Picking the same model as the main one also turns it off.
+
+- The main model works as before and goes first. The second model runs in the background after a line is finalized.
+- In the timeline format, lines that differ show both results below the line with the differing parts highlighted. Punctuation, spaces, full/half width and letter case are ignored. Speech that only the second model could transcribe is shown too.
+- The footer shows matching lines / compared lines. The button next to it saves only the differing lines to a text file. Normal Copy, Save and translation are not affected.
+- Both models stay in memory, and the load on the Mac increases. If more than about 60 seconds of audio is waiting, the comparison is skipped for that line.
+
 ## Language mode
 
 Pick the language mode from the menu next to the model picker.
@@ -80,6 +89,7 @@ These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionCon
 
 - `maxSegmentSeconds` (15 seconds): length at which speech is force-split when someone keeps talking
 - `softSegmentSeconds` (8 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.3 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
+- `maxComparisonBacklogSeconds` (60 seconds): comparisons are skipped when more audio than this is waiting for the second model
 - `silenceRMS` (0.008): upper limit of the threshold for detecting silence. On quiet videos the threshold drops to `silenceRelativeLevel` (15%) of the recent speech level, but never below `minSilenceRMS` (0.002). Raise `silenceRMS` if segments are rarely split on videos with loud background music
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
@@ -104,6 +114,8 @@ Sources/ChromeTranscriber/
   AudioCapture.swift                  Chrome audio capture and 16 kHz conversion
   TranscriptionController.swift       Segmentation and transcription
   CohereTranscriber.swift             Cohere Transcribe 2.0 (experimental)
+  ModelComparison.swift               Results of comparing two models
+  TextDiff.swift                      Finds where two results differ
   ParagraphGrouping.swift             Groups lines into paragraphs
   Punctuation.swift                   Fills in missing Japanese punctuation
   LiveTranslation.swift               On-device translation (macOS 15+)

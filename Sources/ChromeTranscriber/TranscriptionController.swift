@@ -52,6 +52,15 @@ struct ModelOption: Identifiable, Hashable {
     var engine: Engine = .whisper
 }
 
+/// A model loaded in memory. Exactly one of the engines is set.
+private struct LoadedModel {
+    let option: ModelOption
+    var whisper: WhisperKit?
+    var cohere: CohereTranscriber?
+    /// 言語モードごとの例文をトークンにしたもの（自動判定は言語が決まらないので無し）
+    var stylePromptTokens: [LanguageMode: [Int]] = [:]
+}
+
 /// 文字起こしの言語モード
 enum LanguageMode: String, CaseIterable, Identifiable {
     /// 日本語で起こしつつ、英語の部分も英語のまま残す（推奨）
@@ -105,6 +114,14 @@ final class TranscriptionController: ObservableObject {
     @Published var modelID: String {
         didSet { UserDefaults.standard.set(modelID, forKey: "modelID") }
     }
+    /// Second model whose results are compared with the main one. Empty means no comparison.
+    @Published var comparisonModelID: String {
+        didSet { UserDefaults.standard.set(comparisonModelID, forKey: "comparisonModelID") }
+    }
+    /// Comparison results. The key is the line ID, or a new ID for segments the main model dropped.
+    @Published private(set) var comparisons: [UUID: ModelComparison] = [:]
+    /// The second model is still working on finalized lines
+    @Published private(set) var isComparing = false
     @Published var languageMode: LanguageMode {
         didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "languageMode") }
     }
@@ -138,6 +155,7 @@ final class TranscriptionController: ObservableObject {
     private let loudnessHalfLifeSeconds = 60.0         // 「最近の声の大きさ」が半分に下がるまでの時間
     private let minPartialSeconds = 1.0
     private let minPartialInterval = 1.0     // 途中経過を更新する最短間隔（秒）
+    private let maxComparisonBacklogSeconds = 60.0  // Skip comparisons when more audio than this is waiting
     /// 未確定の音声がこれ以上たまったら「遅れている」と表示する
     var lagWarningSeconds: Double { maxSegmentSeconds + 4 }
 
@@ -152,14 +170,17 @@ final class TranscriptionController: ObservableObject {
         "Please subscribe to my channel.", "(music)", "[music]", "[Music]", "(Music)", ".",
     ]
 
-    private var whisper: WhisperKit?
-    private var cohere: CohereTranscriber?
-    private var loadedModelID: String?
+    private var mainModel: LoadedModel?
+    private var comparisonModel: LoadedModel?
+    private var comparisonQueue: [ComparisonJob] = []
+    private var comparisonTask: Task<Void, Never>?
+    /// Incremented by clear() so that a comparison still running is discarded
+    private var comparisonGeneration = 0
+    /// Main model runs in progress. Comparisons start only while this is 0.
+    private var mainRunCount = 0
     private let capture = AudioCapture()
     private let store = SampleStore()
     private var loopTask: Task<Void, Never>?
-    /// 言語モードごとの例文をトークンにしたもの（自動判定は言語が決まらないので無し）
-    private var stylePromptTokens: [LanguageMode: [Int]] = [:]
     private var lastPartialEnd: ContinuousClock.Instant?
     private var lastPartialDuration: Double = 0
     /// Recent peak loudness (RMS), decaying over time. Lets quiet videos use a lower silence threshold.
@@ -172,6 +193,8 @@ final class TranscriptionController: ObservableObject {
     init() {
         let saved = UserDefaults.standard.string(forKey: "modelID")
         modelID = Self.models.contains(where: { $0.id == saved }) ? saved! : Self.models[0].id
+        let savedComparison = UserDefaults.standard.string(forKey: "comparisonModelID")
+        comparisonModelID = Self.models.contains(where: { $0.id == savedComparison }) ? savedComparison! : ""
         languageMode = LanguageMode(rawValue: UserDefaults.standard.string(forKey: "languageMode") ?? "") ?? .mixed
         displayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "displayMode") ?? "") ?? .timeline
         let savedTarget = TranslationTarget(rawValue: UserDefaults.standard.string(forKey: "translationTarget") ?? "") ?? .none
@@ -190,7 +213,7 @@ final class TranscriptionController: ObservableObject {
         guard !isRunning, !isLoadingModel else { return }
         errorMessage = nil
         do {
-            try await ensureModel()
+            try await ensureModels()
 
             store.clear()
             partial = ""
@@ -253,6 +276,9 @@ final class TranscriptionController: ObservableObject {
 
     func clear() {
         lines.removeAll()
+        comparisons.removeAll()
+        comparisonQueue.removeAll()
+        comparisonGeneration += 1
         contextText = ""
         partial = ""
     }
@@ -311,14 +337,22 @@ final class TranscriptionController: ObservableObject {
     }
 
     func save() {
+        save(fullText, name: "文字起こし")
+    }
+
+    func saveComparison() {
+        save(ModelComparison.report(Array(comparisons.values)), name: "モデル比較")
+    }
+
+    private func save(_ text: String, name: String) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmm"
-        panel.nameFieldStringValue = "文字起こし-\(formatter.string(from: Date())).txt"
+        panel.nameFieldStringValue = "\(name)-\(formatter.string(from: Date())).txt"
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try fullText.write(to: url, atomically: true, encoding: .utf8)
+                try text.write(to: url, atomically: true, encoding: .utf8)
             } catch {
                 errorMessage = "保存できませんでした: \(error.localizedDescription)"
             }
@@ -327,33 +361,53 @@ final class TranscriptionController: ObservableObject {
 
     // MARK: - モデル
 
-    private func ensureModel() async throws {
-        if loadedModelID == modelID { return }
+    /// The second model to load, or nil when comparison is off
+    private var comparisonOption: ModelOption? {
+        guard comparisonModelID != modelID else { return nil }
+        return Self.models.first { $0.id == comparisonModelID }
+    }
+
+    private func ensureModels() async throws {
+        let mainOption = Self.models.first { $0.id == modelID } ?? Self.models[0]
+        let secondOption = comparisonOption
+        if mainModel?.option == mainOption, comparisonModel?.option == secondOption { return }
         isLoadingModel = true
         defer { isLoadingModel = false }
         status = "モデルを準備中…（初回はダウンロードに数分かかります）"
-        whisper = nil
-        cohere = nil
-        loadedModelID = nil
-        stylePromptTokens = [:]
-        switch Self.models.first(where: { $0.id == modelID })?.engine ?? .whisper {
-        case .cohere: cohere = try await CohereTranscriber.load(.transcribe2)
-        case .cohereNano: cohere = try await CohereTranscriber.load(.transcribe2Nano)
-        case .whisper: try await loadWhisper()
+        // The waiting comparisons belong to the old second model, which may also be in use right now
+        while let job = nextComparisonJob() { record(job, second: nil) }
+        await comparisonTask?.value
+        // Free the models no longer needed before loading new ones
+        let reusable = [mainModel, comparisonModel].compactMap { $0 }
+            .filter { $0.option == mainOption || $0.option == secondOption }
+        mainModel = nil
+        comparisonModel = nil
+        mainModel = try await load(mainOption, reusing: reusable)
+        if let secondOption {
+            comparisonModel = try await load(secondOption, reusing: reusable)
         }
-        loadedModelID = modelID
     }
 
-    private func loadWhisper() async throws {
-        let pipe = try await WhisperKit(WhisperKitConfig(model: modelID))
-        whisper = pipe
-        if let tokenizer = pipe.tokenizer {
-            for mode in LanguageMode.allCases {
-                guard let prompt = stylePrompt(for: mode) else { continue }
-                stylePromptTokens[mode] = tokenizer.encode(text: " " + prompt)
-                    .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+    private func load(_ option: ModelOption, reusing loaded: [LoadedModel]) async throws -> LoadedModel {
+        if let model = loaded.first(where: { $0.option == option }) { return model }
+        var model = LoadedModel(option: option)
+        switch option.engine {
+        case .cohere: model.cohere = try await CohereTranscriber.load(.transcribe2)
+        case .cohereNano: model.cohere = try await CohereTranscriber.load(.transcribe2Nano)
+        case .whisper:
+            let pipe = try await WhisperKit(WhisperKitConfig(model: option.id))
+            model.whisper = pipe
+            if let tokenizer = pipe.tokenizer {
+                for mode in LanguageMode.allCases {
+                    guard let prompt = stylePrompt(for: mode) else { continue }
+                    model.stylePromptTokens[mode] = tokenizer.encode(text: " " + prompt)
+                        .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                }
             }
+            // WhisperKit would otherwise load the model, and its tokenizer, only at the first transcription
+            try await pipe.loadModels()
         }
+        return model
     }
 
     /// 文体（句読点・英語の書き方）を教えるために Whisper に渡す例文
@@ -405,11 +459,11 @@ final class TranscriptionController: ObservableObject {
         } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceThreshold {
             // 確定前の途中経過（グレー表示）
             let started = ContinuousClock.now
-            let text = await transcribe(all, allowRetry: false)
+            let text = await transcribeWithMain(all, mode: languageMode, context: contextText, allowRetry: false)
             let end = ContinuousClock.now
             lastPartialDuration = Self.seconds(end - started)
             lastPartialEnd = end
-            if isRunning { partial = isHallucination(text) ? "" : text }
+            if isRunning { partial = isHallucination(text, mode: languageMode) ? "" : text }
         }
     }
 
@@ -432,14 +486,16 @@ final class TranscriptionController: ObservableObject {
             partial = ""
             return
         }
-        var text = await transcribe(samples, allowRetry: true)
+        let mode = languageMode
+        let context = contextText
+        var text = await transcribeWithMain(samples, mode: mode, context: context, allowRetry: true)
         partial = ""
         backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
-        let echoesContext = text.count >= 8 && contextText.contains(text)
-        if isHallucination(text) || echoesContext {
+        if isDropped(text, mode: mode, context: context) {
             // 音は鳴っていたのに文字にならなかった（または文脈として渡した前の行をなぞっただけだった）
             droppedSegments += 1
             log.notice("DROPPED \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) text=\(text, privacy: .public)")
+            compare(ComparisonJob(id: UUID(), time: startedAt, samples: samples, main: "", mode: mode, context: context))
             return
         }
         // 話の途中で強制的に区切ったときは文末とは限らないので、句点を補わない
@@ -447,55 +503,122 @@ final class TranscriptionController: ObservableObject {
         log.notice("commit \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) \(text, privacy: .public)")
         contextText = text
         let speech = speechRange(in: samples)
-        lines.append(TranscriptLine(
+        let line = TranscriptLine(
             time: startedAt,
             text: text,
             speechStart: startedAt.addingTimeInterval(Double(speech.lowerBound) / Double(sampleRate)),
             speechEnd: startedAt.addingTimeInterval(Double(speech.upperBound) / Double(sampleRate)),
-            translationTarget: translationTarget))
+            translationTarget: translationTarget)
+        lines.append(line)
+        compare(ComparisonJob(id: line.id, time: startedAt, samples: samples, main: text, mode: mode, context: context))
     }
 
-    private func isHallucination(_ text: String) -> Bool {
+    // MARK: - モデルの比較
+
+    /// Queues a segment for the second model. Never waits, so the main loop is not delayed.
+    private func compare(_ job: ComparisonJob) {
+        guard comparisonModel != nil else { return }
+        let waiting = (comparisonQueue + [job]).reduce(0) { $0 + $1.samples.count }
+        guard Double(waiting) / Double(sampleRate) <= maxComparisonBacklogSeconds else {
+            record(job, second: nil)
+            return
+        }
+        comparisonQueue.append(job)
+        guard comparisonTask == nil else { return }
+        isComparing = true
+        comparisonTask = Task {
+            while let job = nextComparisonJob() { await runComparison(job) }
+            isComparing = false
+            comparisonTask = nil
+        }
+    }
+
+    private func nextComparisonJob() -> ComparisonJob? {
+        comparisonQueue.isEmpty ? nil : comparisonQueue.removeFirst()
+    }
+
+    private func runComparison(_ job: ComparisonJob) async {
+        guard let model = comparisonModel else { return }
+        let generation = comparisonGeneration
+        // Let the main model go first
+        while mainRunCount > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+        let text = await transcribe(job.samples, with: model, mode: job.mode, context: job.context, allowRetry: true)
+        guard generation == comparisonGeneration else { return }
+        record(job, second: text.map { isDropped($0, mode: job.mode, context: job.context) ? "" : $0 })
+    }
+
+    /// - Parameter second: nil when the comparison was skipped or failed
+    private func record(_ job: ComparisonJob, second: String?) {
+        // Both models found nothing: there is nothing to compare
+        if job.main.isEmpty, second?.isEmpty == true { return }
+        guard let mainModel, let comparisonModel else { return }
+        comparisons[job.id] = ModelComparison(
+            id: job.id, time: job.time,
+            mainLabel: mainModel.option.label, secondLabel: comparisonModel.option.label,
+            main: job.main, second: second)
+    }
+
+    /// Text that is not kept as a line: nothing useful, or just a repeat of the previous line given as context
+    private func isDropped(_ text: String, mode: LanguageMode, context: String) -> Bool {
+        isHallucination(text, mode: mode) || (text.count >= 8 && context.contains(text))
+    }
+
+    private func isHallucination(_ text: String, mode: LanguageMode) -> Bool {
         if text.isEmpty || hallucinations.contains(text) { return true }
         // プロンプトをそのまま繰り返しただけの出力も捨てる
-        if text.count >= 10, let prompt = stylePrompt(for: languageMode),
+        if text.count >= 10, let prompt = stylePrompt(for: mode),
            prompt.contains(text) || text.contains(prompt) { return true }
         return false
+    }
+
+    private func transcribeWithMain(_ samples: [Float], mode: LanguageMode, context: String, allowRetry: Bool) async -> String {
+        guard let mainModel else { return "" }
+        mainRunCount += 1
+        defer { mainRunCount -= 1 }
+        return await transcribe(samples, with: mainModel, mode: mode, context: context, allowRetry: allowRetry) ?? ""
     }
 
     /// 1回目の結果が空（Whisper が「無音」「自信がない」と判断して区間ごと捨てた）なのに音が鳴っていた場合、
     /// 判定をゆるめて起こし直す。区間の頭が言葉の途中から始まると最初の1文字の自信が低くなり、
     /// WhisperKit は firstTokenLogProbThreshold で区間全体を空にしてしまうため、それも外す。
     /// 日本語＋英語・自動判定では、日本語固定で英語が空振りすることもあるので言語自動判定で起こし直す。
-    private func transcribe(_ samples: [Float], allowRetry: Bool) async -> String {
-        if let cohere {
-            return await transcribe(samples, with: cohere, allowRetry: allowRetry)
+    /// 失敗したときは errorMessage に理由を入れて nil を返す。
+    private func transcribe(
+        _ samples: [Float], with model: LoadedModel, mode: LanguageMode, context: String, allowRetry: Bool
+    ) async -> String? {
+        if let cohere = model.cohere {
+            return await transcribe(samples, with: cohere, mode: mode, allowRetry: allowRetry)
         }
-        guard whisper != nil else { return "" }
-        var options = decodingOptions(for: languageMode)
-        if allowRetry { options.promptTokens = promptTokens(base: options.promptTokens) }
-        let first = await runWhisper(samples, options: options)
-        guard allowRetry, isHallucination(first) else { return first }
+        guard let whisper = model.whisper else { return nil }
+        let styleTokens = model.stylePromptTokens[mode]
+        var options = decodingOptions(for: mode)
+        options.promptTokens = allowRetry
+            ? promptTokens(base: styleTokens, context: context, whisper: whisper)
+            : styleTokens
+        let first = await runWhisper(whisper, samples, options: options)
+        guard allowRetry, isHallucination(first ?? "", mode: mode) else { return first }
 
-        var retry = decodingOptions(for: languageMode == .mixed ? .auto : languageMode)
+        let retryMode = mode == .mixed ? .auto : mode
+        var retry = decodingOptions(for: retryMode)
         // 例文が原因で空になることもあるので、再試行では直前の文だけを渡す
-        retry.promptTokens = promptTokens(base: nil)
+        retry.promptTokens = promptTokens(base: nil, context: context, whisper: whisper)
         // 再試行では「無音・自信なしなら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
         retry.noSpeechThreshold = 0.8
         retry.firstTokenLogProbThreshold = nil
-        let second = await runWhisper(samples, options: retry)
-        let secondFailed = isHallucination(second)
-        let mode = languageMode.rawValue
-        let outcome = secondFailed ? "still empty" : second
-        log.notice("retry (\(mode, privacy: .public)): \(outcome, privacy: .public)")
+        let second = await runWhisper(whisper, samples, options: retry)
+        let secondFailed = isHallucination(second ?? "", mode: mode)
+        let outcome = secondFailed ? "still empty" : (second ?? "")
+        log.notice("retry (\(mode.rawValue, privacy: .public)): \(outcome, privacy: .public)")
         return secondFailed ? first : second
     }
 
     /// Cohere takes no prompt or thresholds, so only the language is chosen here.
     /// In mixed mode an empty result is retried with language detection, as with Whisper.
-    private func transcribe(_ samples: [Float], with cohere: CohereTranscriber, allowRetry: Bool) async -> String {
+    private func transcribe(
+        _ samples: [Float], with cohere: CohereTranscriber, mode: LanguageMode, allowRetry: Bool
+    ) async -> String? {
         let code: String?
-        switch languageMode {
+        switch mode {
         case .mixed, .japanese: code = language
         case .english: code = englishLanguage
         case .auto: code = nil
@@ -503,22 +626,22 @@ final class TranscriptionController: ObservableObject {
         do {
             let first = try await cohere.transcribe(samples, language: code)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard allowRetry, languageMode == .mixed, isHallucination(first) else { return first }
+            guard allowRetry, mode == .mixed, isHallucination(first, mode: mode) else { return first }
             let second = try await cohere.transcribe(samples, language: nil)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return isHallucination(second) ? first : second
+            return isHallucination(second, mode: mode) ? first : second
         } catch {
             errorMessage = "文字起こしエラー: \(error.localizedDescription)"
-            return ""
+            return nil
         }
     }
 
     /// 直前に確定した文（末尾の最大60文字）を Whisper の「前の文脈」として渡すトークン列を作る
-    private func promptTokens(base: [Int]?) -> [Int]? {
-        guard !contextText.isEmpty, let tokenizer = whisper?.tokenizer else { return base }
-        let context = tokenizer.encode(text: " " + String(contextText.suffix(60)))
+    private func promptTokens(base: [Int]?, context: String, whisper: WhisperKit) -> [Int]? {
+        guard !context.isEmpty, let tokenizer = whisper.tokenizer else { return base }
+        let tokens = tokenizer.encode(text: " " + String(context.suffix(60)))
             .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-        return (base ?? []) + context
+        return (base ?? []) + tokens
     }
 
     private func decodingOptions(for mode: LanguageMode) -> DecodingOptions {
@@ -528,7 +651,6 @@ final class TranscriptionController: ObservableObject {
         options.usePrefillPrompt = true
         options.skipSpecialTokens = true
         options.withoutTimestamps = true
-        options.promptTokens = stylePromptTokens[mode]
         switch mode {
         case .japanese:
             options.language = language
@@ -546,8 +668,7 @@ final class TranscriptionController: ObservableObject {
         return options
     }
 
-    private func runWhisper(_ samples: [Float], options: DecodingOptions) async -> String {
-        guard let whisper else { return "" }
+    private func runWhisper(_ whisper: WhisperKit, _ samples: [Float], options: DecodingOptions) async -> String? {
         do {
             let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
             let text = results.map(\.text).joined()
@@ -555,7 +676,7 @@ final class TranscriptionController: ObservableObject {
             return Punctuation.replaceSpaces(in: text)
         } catch {
             errorMessage = "文字起こしエラー: \(error.localizedDescription)"
-            return ""
+            return nil
         }
     }
 

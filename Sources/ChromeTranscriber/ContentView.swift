@@ -76,6 +76,23 @@ struct ContentView: View {
             }
 
             HStack(spacing: 8) {
+                Text("比較")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Picker("比較するモデル", selection: $controller.comparisonModelID) {
+                    Text("比較なし").tag("")
+                    ForEach(TranscriptionController.models) { model in
+                        Text(model.label).tag(model.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 260)
+                .disabled(controller.isRunning || controller.isLoadingModel)
+                .help("確定した行を2つ目のモデルでも起こし、違う部分を時系列表示で行の下に示します。上と同じモデルを選んだときは比較しません。メモリと処理の負荷が増えます。")
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
                 if controller.isLoadingModel {
                     ProgressView().controlSize(.small)
                 } else {
@@ -134,15 +151,22 @@ struct ContentView: View {
 
                     switch controller.displayMode {
                     case .timeline:
-                        ForEach(controller.lines) { line in
+                        ForEach(timelineItems) { item in
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(Self.timeFormatter.string(from: line.time))
+                                Text(Self.timeFormatter.string(from: item.time))
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                TranscriptEntry(
-                                    text: line.text,
-                                    translation: line.translation,
-                                    isTranslating: line.translation == nil && line.translationTarget != .none)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if let line = item.line {
+                                        TranscriptEntry(
+                                            text: line.text,
+                                            translation: line.translation,
+                                            isTranslating: line.translation == nil && line.translationTarget != .none)
+                                    }
+                                    if let comparison = item.comparison {
+                                        ComparisonEntry(comparison: comparison)
+                                    }
+                                }
                             }
                         }
                     case .paragraph:
@@ -187,7 +211,22 @@ struct ContentView: View {
             .onChange(of: controller.lines.last?.translation) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
+            .onChange(of: timelineItems.last?.comparison) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
         }
+    }
+
+    /// Lines in order, plus segments that only the second model could transcribe
+    private var timelineItems: [TimelineItem] {
+        let comparisons = controller.comparisons
+        let items = controller.lines.map {
+            TimelineItem(id: $0.id, time: $0.time, line: $0, comparison: comparisons[$0.id])
+        }
+        let missed = comparisons.values.filter { $0.main.isEmpty && $0.second != nil }.map {
+            TimelineItem(id: $0.id, time: $0.time, line: nil, comparison: $0)
+        }
+        return missed.isEmpty ? items : (items + missed).sorted { $0.time < $1.time }
     }
 
     // MARK: - フッター
@@ -205,6 +244,7 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
                     .help("音は鳴っていたのに文字にならなかった区間の数です。詳しくはターミナルで log stream --predicate 'subsystem == \"ChromeTranscriber\"' を実行すると見られます。")
             }
+            comparisonSummary
             Text(AppVersion.display)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)
@@ -217,9 +257,29 @@ struct ContentView: View {
                 .keyboardShortcut("s", modifiers: [.command])
                 .disabled(controller.lines.isEmpty)
             Button("クリア", systemImage: "trash", action: controller.clear)
-                .disabled(controller.lines.isEmpty && controller.partial.isEmpty)
+                .disabled(controller.lines.isEmpty && controller.partial.isEmpty && controller.comparisons.isEmpty)
         }
         .padding(10)
+    }
+
+    @ViewBuilder
+    private var comparisonSummary: some View {
+        if !controller.comparisons.isEmpty {
+            let compared = controller.comparisons.values.filter { $0.second != nil }
+            let matching = compared.filter { !$0.isDifferent }.count
+            let skipped = controller.comparisons.count - compared.count
+            Text("一致 \(matching) / \(compared.count) 行" + (skipped > 0 ? "（省略 \(skipped)）" : ""))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("2つのモデルの結果が一致した行と、比較した行の数です。句読点・空白・全角半角・大文字小文字の違いは無視します。省略は、処理が追いつかない、またはエラーのため比較しなかった行です。")
+            if controller.isComparing {
+                ProgressView().controlSize(.mini)
+                    .help("比較中です。")
+            }
+            Button("比較を保存…", systemImage: "arrow.left.arrow.right.square", action: controller.saveComparison)
+                .labelStyle(.iconOnly)
+                .help("2つのモデルで結果が違った行だけをテキストに保存します。")
+        }
     }
 
     private func applyWindowLevel() {
@@ -255,6 +315,58 @@ struct TranscriptEntry: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A transcript line, or a segment the main model dropped (line is nil)
+private struct TimelineItem: Identifiable {
+    let id: UUID
+    let time: Date
+    let line: TranscriptLine?
+    let comparison: ModelComparison?
+}
+
+/// Where the second model differs from the main one. Shows nothing when they match.
+private struct ComparisonEntry: View {
+    let comparison: ModelComparison
+
+    var body: some View {
+        if let diff = comparison.diff {
+            if !diff.isMatch {
+                VStack(alignment: .leading, spacing: 2) {
+                    // Without this, words missing from the second result would not be visible
+                    if diff.first.contains(where: \.isDifferent) || comparison.main.isEmpty {
+                        row("主", diff.first)
+                    }
+                    row("比較", diff.second)
+                }
+            }
+        } else {
+            Text("比較を省略しました")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func row(_ label: String, _ segments: [TextDiff.Segment]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            Text(segments.isEmpty ? "（文字なし）" : Self.highlighted(segments))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func highlighted(_ segments: [TextDiff.Segment]) -> AttributedString {
+        segments.reduce(into: AttributedString()) { result, segment in
+            var part = AttributedString(segment.text)
+            if segment.isDifferent { part.backgroundColor = Color.yellow.opacity(0.35) }
+            result += part
+        }
     }
 }
 

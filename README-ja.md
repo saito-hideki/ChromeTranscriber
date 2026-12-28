@@ -46,6 +46,15 @@ open build/ChromeTranscriber.app
 | 標準 (small) | 軽くて速い。精度はやや落ちる |
 | 軽量 (base) | 古めの Mac やバッテリー節約向け |
 
+## 2つのモデルの比較（試験的）
+
+「比較」メニューで2つ目のモデルを選ぶと、確定した行をそのモデルでも起こし、結果が違う部分を確認できます。既定は「比較なし」です。主モデルと同じモデルを選んだときも比較しません。
+
+- 主モデルの動作は今までと同じで、優先して動きます。2つ目のモデルは、行が確定した後に裏で動きます。
+- 時系列表示では、結果が違う行の下に両方の結果を並べ、違う部分に色を付けます。句読点・空白・全角半角・大文字小文字の違いは無視します。2つ目のモデルだけが起こせた発話も表示します。
+- フッターに「一致した行 / 比較した行」を表示します。隣のボタンで、違った行だけをテキストに保存できます。通常のコピー・保存・翻訳には影響しません。
+- 2つのモデルを同時にメモリに置くため、Mac の負荷が増えます。比較待ちの音声が約60秒を超えると、その行の比較は省略します。
+
 ## 言語モード
 
 モデル選択の隣のメニューで切り替えます。
@@ -80,6 +89,7 @@ open build/ChromeTranscriber.app
 
 - `maxSegmentSeconds`（15秒）: 話し続けているときに強制的に区切る長さ
 - `softSegmentSeconds`（8秒）: これを超えたら息継ぎ程度の短い間（`pauseWindowSeconds` 0.3秒、区間平均の `pauseRelativeLevel` 25% 以下）でも区切る
+- `maxComparisonBacklogSeconds`（60秒）: 2つ目のモデルを待つ音声がこれを超えたら、比較を省略する
 - `silenceRMS`（0.008）: 無音判定のしきい値の上限。音量の小さい動画では、最近の声の大きさの `silenceRelativeLevel`（15%）まで自動で下がる（下限は `minSilenceRMS` の 0.002）。BGM が大きい動画で区切られにくい場合は上げる
 - `language`（"ja"）: 「日本語＋英語」「日本語のみ」モードで使う主言語
 - 翻訳先の言語: `Sources/ChromeTranscriber/LiveTranslation.swift` の `TranslationTarget` で追加・削除できます
@@ -104,6 +114,8 @@ Sources/ChromeTranscriber/
   AudioCapture.swift                  Chrome の音声取り込みと 16kHz 変換
   TranscriptionController.swift       区切り判定と文字起こし
   CohereTranscriber.swift             Cohere Transcribe 2.0（試験的）
+  ModelComparison.swift               2つのモデルの比較結果
+  TextDiff.swift                      2つの結果の違いを調べる処理
   ParagraphGrouping.swift             行を段落にまとめる処理
   Punctuation.swift                   日本語の句読点を補う処理
   LiveTranslation.swift               オンデバイス翻訳（macOS 15 以降）
