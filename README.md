@@ -52,7 +52,8 @@ Pick a second model from the "比較" (Compare) menu to transcribe each finalize
 
 - The main model works as before and goes first. The second model runs in the background after a line is finalized.
 - In the timeline format, lines that differ show both results below the line with the differing parts highlighted. Punctuation, spaces, full/half width and letter case are ignored. Speech that only the second model could transcribe is shown too.
-- The footer shows matching lines / compared lines. The button next to it saves only the differing lines to a text file. Normal Copy, Save and translation are not affected.
+- The footer shows matching lines / compared lines. The button next to it saves only the differing lines to a text file. Normal Copy, Save and translation use the main model's text, except for the lines described next.
+- When the main model returns no text, or far too little for the amount of speech, and the second model has clearly more, the second model's text is used for the line. The line is marked "比較モデルの結果で補いました" in the Timeline format, and （比較モデル） is added in Timeline Copy and Save. The Paragraphs format uses the text without a mark. If the second model hears nothing either, a line with hardly any text is removed.
 - Both models stay in memory, and the load on the Mac increases. If more than about 60 seconds of audio is waiting, the comparison is skipped for that line.
 
 ## Language mode
@@ -100,7 +101,9 @@ These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionCon
 - `maxSegmentSeconds` (15 seconds): length at which speech is force-split when someone keeps talking
 - `softSegmentSeconds` (8 seconds): past this length, a short breath-like pause (`pauseWindowSeconds` 0.3 s, quieter than `pauseRelativeLevel` 25% of the segment average) is enough to split
 - `maxComparisonBacklogSeconds` (60 seconds): comparisons are skipped when more audio than this is waiting for the second model
-- `silenceRMS` (0.008): upper limit of the threshold for detecting silence. On quiet videos the threshold drops to `silenceRelativeLevel` (15%) of the recent speech level, but never below `minSilenceRMS` (0.002). Raise `silenceRMS` if segments are rarely split on videos with loud background music
+- `silenceRMS` (0.008): upper limit of the threshold for detecting silence. It drops to `silenceRelativeLevel` (15%) of the loudest sound in the audio not yet finalized, but never below `minSilenceRMS` (0.002), so a quiet speaker after a loud one is not taken for silence. Raise `silenceRMS` if segments are rarely split on videos with loud background music
+- `minVoicedSeconds` (0.3 seconds): a segment with less sound than this is discarded as silence
+- `minCharactersPerVoicedSecond` (4): when a segment with at least `sparseCheckSeconds` (3 seconds) of sound has less text than this, the model is assumed to have lost speech. The second model's text is used, or without a comparison model the segment is transcribed again in two halves
 - `language` ("ja"): main language used by the "Japanese + English" and "Japanese only" modes
 - Translation targets: add or remove cases in `TranslationTarget` in `Sources/ChromeTranscriber/LiveTranslation.swift`
 - Paragraph splitting: pause lengths, paragraph lengths and topic-changing phrases are at the top of `ParagraphGrouping` in `Sources/ChromeTranscriber/ParagraphGrouping.swift`
@@ -108,7 +111,7 @@ These can be changed near the top of `Sources/ChromeTranscriber/TranscriptionCon
 - `japanesePrompt` / `englishPrompt`: example text given to Whisper in the "Japanese only" / "English only" modes to encourage punctuation
 - Punctuation repair: `Sources/ChromeTranscriber/Punctuation.swift` fills in Japanese 「、」「。」 that Whisper left out (spaces used in place of punctuation, and sentence endings such as 「です」)
 
-To investigate missed speech, check the "空振り N 区間" (missed segments) count in the footer, or run this in Terminal to see the result of each segment:
+To investigate missed speech, check the "空振り N 区間" (missed segments) count and the "無音扱い N 区間" (faint sound treated as silence) count in the footer, or run this in Terminal to see the result of each segment:
 
 ```
 log stream --predicate 'subsystem == "ChromeTranscriber"'

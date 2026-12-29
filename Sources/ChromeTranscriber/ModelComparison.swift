@@ -46,10 +46,20 @@ struct ModelComparison: Identifiable, Equatable {
 
 /// A segment waiting to be transcribed by the second model
 struct ComparisonJob {
-    let id: UUID
+    var id: UUID
     let time: Date
+    let speechStart: Date
+    let speechEnd: Date
     let samples: [Float]
-    let main: String
+    /// Seconds of sound in the samples
+    let voiced: Double
+    /// Empty when the main model produced no text
+    var main: String
+    /// The main model's text is far too short for the amount of sound
+    let isSparse: Bool
+    let endsSentence: Bool
     let mode: LanguageMode
-    let context: String
+
+    /// The main model lost speech, so the second model's text may replace it
+    var needsRescue: Bool { main.isEmpty || isSparse }
 }

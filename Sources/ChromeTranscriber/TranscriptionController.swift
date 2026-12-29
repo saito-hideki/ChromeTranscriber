@@ -14,6 +14,8 @@ struct TranscriptLine: Identifiable, Equatable {
     var translationTarget: TranslationTarget = .none
     /// 訳文。nil は未翻訳、空文字は「訳さない／訳せなかった」
     var translation: String?
+    /// The text came from the second model because the main one lost speech
+    var isFromSecondModel = false
 }
 
 /// キャプチャ用キューとメインスレッドの両方から触るサンプル置き場
@@ -111,6 +113,8 @@ final class TranscriptionController: ObservableObject {
     @Published var backlogSeconds: Double = 0
     /// 音は鳴っていたのに文字にならなかった区間の数（取りこぼしの目安）
     @Published var droppedSegments = 0
+    /// Segments discarded as silence although they contained some faint sound
+    @Published var silentSegments = 0
     @Published var modelID: String {
         didSet { UserDefaults.standard.set(modelID, forKey: "modelID") }
     }
@@ -161,8 +165,10 @@ final class TranscriptionController: ObservableObject {
     private let pauseRelativeLevel: Float = 0.25  // 区間の平均音量の何割以下を「間」とみなすか
     private let silenceRMS: Float = 0.008    // 無音判定のしきい値（上限）
     private let minSilenceRMS: Float = 0.002 // 音量の小さい動画でも、しきい値をこれより下げない
-    private let silenceRelativeLevel: Float = 0.15     // 最近の声の大きさの何割以下を無音とみなすか
-    private let loudnessHalfLifeSeconds = 60.0         // 「最近の声の大きさ」が半分に下がるまでの時間
+    private let silenceRelativeLevel: Float = 0.15     // Silence is below this share of the loudest sound in the same buffer
+    private let minVoicedSeconds = 0.3       // Discard a segment as silence when it has less sound than this
+    private let minCharactersPerVoicedSecond = 4.0  // Fewer characters than this means the model lost speech
+    private let sparseCheckSeconds = 3.0     // Only segments with at least this much sound are checked for lost speech
     private let minPartialSeconds = 1.0
     private let minPartialInterval = 1.0     // 途中経過を更新する最短間隔（秒）
     private let maxComparisonBacklogSeconds = 60.0  // Skip comparisons when more audio than this is waiting
@@ -180,6 +186,10 @@ final class TranscriptionController: ObservableObject {
         "Please subscribe to my channel.", "(music)", "[music]", "[Music]", "(Music)", ".",
     ]
 
+    /// Phrases Whisper makes up on noise or music when a segment is retried with looser checks.
+    /// They can be real speech, so only a retry that returns nothing else is discarded.
+    private let retryHallucinations: Set<String> = ["Thank you.", "Thank you", "you", "You", "So", "So,", "Bye."]
+
     private var mainModel: LoadedModel?
     private var comparisonModel: LoadedModel?
     private var comparisonQueue: [ComparisonJob] = []
@@ -193,11 +203,6 @@ final class TranscriptionController: ObservableObject {
     private var loopTask: Task<Void, Never>?
     private var lastPartialEnd: ContinuousClock.Instant?
     private var lastPartialDuration: Double = 0
-    /// Recent peak loudness (RMS), decaying over time. Lets quiet videos use a lower silence threshold.
-    private var recentLoudness: Float = 0
-    private var lastLoudnessUpdate: ContinuousClock.Instant?
-    /// 直前に確定した文。次の区間の文脈として Whisper に渡し、区切り目での読み落としを防ぐ
-    private var contextText = ""
     private let log = Logger(subsystem: "ChromeTranscriber", category: "segments")
 
     init() {
@@ -231,11 +236,9 @@ final class TranscriptionController: ObservableObject {
             partial = ""
             backlogSeconds = 0
             droppedSegments = 0
-            contextText = ""
+            silentSegments = 0
             lastPartialEnd = nil
             lastPartialDuration = 0
-            recentLoudness = 0
-            lastLoudnessUpdate = nil
             let store = self.store
             capture.onSamples = { samples in store.append(samples) }
             capture.onError = { [weak self] error in
@@ -274,9 +277,8 @@ final class TranscriptionController: ObservableObject {
         // 残っている音声を確定させる
         let remaining = store.snapshot()
         store.clear()
-        updateLoudness(remaining)
         let remainingStart = Date().addingTimeInterval(-Double(remaining.count) / Double(sampleRate))
-        if Double(remaining.count) / Double(sampleRate) >= 0.5, rms(remaining) >= silenceThreshold {
+        if Double(remaining.count) / Double(sampleRate) >= 0.5 {
             status = "残りを文字起こし中…"
             await commit(remaining, startedAt: remainingStart, reason: "stop")
         }
@@ -291,7 +293,6 @@ final class TranscriptionController: ObservableObject {
         comparisons.removeAll()
         comparisonQueue.removeAll()
         comparisonGeneration += 1
-        contextText = ""
         partial = ""
     }
 
@@ -314,6 +315,7 @@ final class TranscriptionController: ObservableObject {
         formatter.dateFormat = "HH:mm:ss"
         return lines.map { line in
             var entry = "[\(formatter.string(from: line.time))] \(line.text)"
+            if line.isFromSecondModel { entry += "（比較モデル）" }
             if let translation = line.translation, !translation.isEmpty {
                 entry += "\n           → \(translation)"
             }
@@ -473,12 +475,12 @@ final class TranscriptionController: ObservableObject {
         backlogSeconds = seconds
 
         guard seconds >= 0.5 else { return }
-        updateLoudness(all)
+        let threshold = silenceThreshold(for: all)
 
         // バッファ先頭の音声が鳴っていたおおよその時刻（行のタイムスタンプに使う）
         let bufferStart = Date().addingTimeInterval(-seconds)
         let tailCount = Int(silenceTailSeconds * Double(sampleRate))
-        let tailSilent = rms(all.suffix(tailCount)) < silenceThreshold
+        let tailSilent = rms(all.suffix(tailCount)) < threshold
 
         if seconds >= minSegmentSeconds && tailSilent {
             // はっきりした無音: 全部確定
@@ -497,10 +499,10 @@ final class TranscriptionController: ObservableObject {
             // 途切れない会話でも、息継ぎ程度の短い間があればそこで確定
             store.dropFirst(split)
             await commit(Array(all.prefix(split)), startedAt: bufferStart, reason: "pause")
-        } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= silenceThreshold {
+        } else if seconds >= minPartialSeconds, shouldUpdatePartial(), rms(all) >= threshold {
             // 確定前の途中経過（グレー表示）
             let started = ContinuousClock.now
-            let text = await transcribeWithMain(all, mode: languageMode, context: contextText, allowRetry: false)
+            let text = await transcribeWithMain(all, mode: languageMode, allowRetry: false)
             let end = ContinuousClock.now
             lastPartialDuration = Self.seconds(end - started)
             lastPartialEnd = end
@@ -522,36 +524,70 @@ final class TranscriptionController: ObservableObject {
     private func commit(_ samples: [Float], startedAt: Date, reason: String) async {
         let duration = String(format: "%.1f", Double(samples.count) / Double(sampleRate))
         let loudness = rms(samples)
-        guard loudness >= silenceThreshold else {
-            log.notice("skip silent segment \(duration, privacy: .public)s (\(reason, privacy: .public))")
+        let voiced = voicedSeconds(in: samples)
+        guard voiced >= minVoicedSeconds else {
+            let peak = windowLevels(samples).max() ?? 0
+            if peak >= minSilenceRMS { silentSegments += 1 }
+            log.notice("skip silent segment \(duration, privacy: .public)s rms=\(loudness, privacy: .public) peak=\(peak, privacy: .public) threshold=\(self.voiceThreshold(for: samples), privacy: .public) voiced=\(voiced, privacy: .public)s (\(reason, privacy: .public))")
             partial = ""
             return
         }
         let mode = languageMode
-        let context = contextText
-        var text = await transcribeWithMain(samples, mode: mode, context: context, allowRetry: true)
+        var text = await transcribeWithMain(samples, mode: mode, allowRetry: true)
+        var dropped = isHallucination(text, mode: mode)
+        var isSparse = !dropped && isTooShort(text, voiced: voiced)
+        if isSparse || (dropped && voiced >= sparseCheckSeconds), comparisonModel == nil,
+           let better = await transcribeInHalves(samples, voiced: voiced, mode: mode, insteadOf: dropped ? "" : text) {
+            log.notice("sparse: \(text.count, privacy: .public) -> \(better.count, privacy: .public) chars in halves, voiced=\(voiced, privacy: .public)s")
+            text = better
+            dropped = false
+            isSparse = false
+        }
+        if isSparse, Double(Self.letterCount(text)) < voiced { dropped = true }  // Invented on noise or music
         partial = ""
         backlogSeconds = Double(store.snapshot().count) / Double(sampleRate)
-        if isDropped(text, mode: mode, context: context) {
-            // 音は鳴っていたのに文字にならなかった（または文脈として渡した前の行をなぞっただけだった）
+        let speech = speechRange(in: samples)
+        var job = ComparisonJob(
+            id: UUID(), time: startedAt,
+            speechStart: startedAt.addingTimeInterval(Double(speech.lowerBound) / Double(sampleRate)),
+            speechEnd: startedAt.addingTimeInterval(Double(speech.upperBound) / Double(sampleRate)),
+            samples: samples, voiced: voiced, main: dropped ? "" : text, isSparse: isSparse,
+            endsSentence: reason != "max", mode: mode)
+        if dropped {
+            // 音は鳴っていたのに文字にならなかった
             droppedSegments += 1
-            log.notice("DROPPED \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) text=\(text, privacy: .public)")
-            compare(ComparisonJob(id: UUID(), time: startedAt, samples: samples, main: "", mode: mode, context: context))
+            log.notice("DROPPED \(duration, privacy: .public)s rms=\(loudness, privacy: .public) voiced=\(voiced, privacy: .public)s (\(reason, privacy: .public)) text=\(text, privacy: .public)")
+            compare(job)
             return
         }
         // 話の途中で強制的に区切ったときは文末とは限らないので、句点を補わない
         if reason != "max" { text = Punctuation.closeSentence(text) }
-        log.notice("commit \(duration, privacy: .public)s rms=\(loudness, privacy: .public) (\(reason, privacy: .public)) \(text, privacy: .public)")
-        contextText = text
-        let speech = speechRange(in: samples)
+        log.notice("commit \(duration, privacy: .public)s rms=\(loudness, privacy: .public) voiced=\(voiced, privacy: .public)s sparse=\(isSparse, privacy: .public) (\(reason, privacy: .public)) \(text, privacy: .public)")
+        job.main = text
         let line = TranscriptLine(
-            time: startedAt,
-            text: text,
-            speechStart: startedAt.addingTimeInterval(Double(speech.lowerBound) / Double(sampleRate)),
-            speechEnd: startedAt.addingTimeInterval(Double(speech.upperBound) / Double(sampleRate)),
+            time: startedAt, text: text, speechStart: job.speechStart, speechEnd: job.speechEnd,
             translationTarget: translationTarget)
+        job.id = line.id
         lines.append(line)
-        compare(ComparisonJob(id: line.id, time: startedAt, samples: samples, main: text, mode: mode, context: context))
+        compare(job)
+    }
+
+    /// Transcribes a segment in two pieces cut at a pause. A model that lost speech in the middle of
+    /// a segment often finds it in a shorter one. Returns nil unless the result is clearly more complete.
+    private func transcribeInHalves(
+        _ samples: [Float], voiced: Double, mode: LanguageMode, insteadOf text: String
+    ) async -> String? {
+        let seconds = Double(samples.count) / Double(sampleRate)
+        let split = quietestSplit(in: samples, from: seconds * 0.3, to: seconds * 0.7)
+        var pieces: [String] = []
+        for piece in [samples[..<split], samples[split...]] {
+            let result = await transcribeWithMain(Array(piece), mode: mode, allowRetry: false)
+            if !isHallucination(result, mode: mode) { pieces.append(result) }
+        }
+        let joined = pieces.joined()
+        // Phrases invented on noise or music add up too, but stay far below the length of real speech
+        let isPlausible = Double(Self.letterCount(joined)) >= voiced * minCharactersPerVoicedSecond / 2
+        return isPlausible && isClearlyLonger(joined, than: text) ? joined : nil
     }
 
     // MARK: - モデルの比較
@@ -559,12 +595,23 @@ final class TranscriptionController: ObservableObject {
     /// Queues a segment for the second model. Never waits, so the main loop is not delayed.
     private func compare(_ job: ComparisonJob) {
         guard comparisonModel != nil else { return }
+        if job.needsRescue {
+            // Lost speech comes first, and is never skipped
+            comparisonQueue.insert(job, at: comparisonQueue.firstIndex { !$0.needsRescue } ?? comparisonQueue.count)
+            startComparing()
+            return
+        }
         let waiting = (comparisonQueue + [job]).reduce(0) { $0 + $1.samples.count }
         guard Double(waiting) / Double(sampleRate) <= maxComparisonBacklogSeconds else {
+            log.notice("comparison skipped, waiting=\(Double(waiting) / Double(self.sampleRate), privacy: .public)s")
             record(job, second: nil)
             return
         }
         comparisonQueue.append(job)
+        startComparing()
+    }
+
+    private func startComparing() {
         guard comparisonTask == nil else { return }
         isComparing = true
         comparisonTask = Task {
@@ -583,9 +630,37 @@ final class TranscriptionController: ObservableObject {
         let generation = comparisonGeneration
         // Let the main model go first
         while mainRunCount > 0 { try? await Task.sleep(for: .milliseconds(50)) }
-        let text = await transcribe(job.samples, with: model, mode: job.mode, context: job.context, allowRetry: true)
+        let text = await transcribe(job.samples, with: model, mode: job.mode, allowRetry: true)
         guard generation == comparisonGeneration else { return }
-        record(job, second: text.map { isDropped($0, mode: job.mode, context: job.context) ? "" : $0 })
+        let second = text.map { isHallucination($0, mode: job.mode) ? "" : $0 }
+        // A few characters for a long stretch of sound is typical of text invented on noise or music
+        let isInvented = job.main.isEmpty && isTooShort(second ?? "", voiced: job.voiced)
+        let usesSecond = job.needsRescue && !isInvented && isClearlyLonger(second ?? "", than: job.main)
+        log.notice("compared main=\(job.main.count, privacy: .public) second=\(second?.count ?? -1, privacy: .public) chars voiced=\(job.voiced, privacy: .public)s sparse=\(job.isSparse, privacy: .public) used=\(usesSecond ? "second" : "main", privacy: .public)")
+        if job.isSparse, second?.isEmpty == true, let index = lines.firstIndex(where: { $0.id == job.id }) {
+            // Hardly any text from one model and none from the other: there was no speech
+            lines.remove(at: index)
+            droppedSegments += 1
+        }
+        record(usesSecond ? useSecond(second ?? "", for: job) : job, second: second)
+    }
+
+    /// Shows the second model's text as the line, because the main model lost speech.
+    /// The line gets a new ID, so a translation of the old text that is still running is ignored.
+    private func useSecond(_ second: String, for job: ComparisonJob) -> ComparisonJob {
+        let text = job.endsSentence ? Punctuation.closeSentence(second) : second
+        let line = TranscriptLine(
+            time: job.time, text: text, speechStart: job.speechStart, speechEnd: job.speechEnd,
+            translationTarget: translationTarget, isFromSecondModel: true)
+        if let index = lines.firstIndex(where: { $0.id == job.id }) {
+            lines[index] = line
+        } else {
+            lines.insert(line, at: lines.firstIndex { $0.time > job.time } ?? lines.count)
+            droppedSegments = max(0, droppedSegments - 1)
+        }
+        var updated = job
+        updated.id = line.id
+        return updated
     }
 
     /// - Parameter second: nil when the comparison was skipped or failed
@@ -599,9 +674,19 @@ final class TranscriptionController: ObservableObject {
             main: job.main, second: second)
     }
 
-    /// Text that is not kept as a line: nothing useful, or just a repeat of the previous line given as context
-    private func isDropped(_ text: String, mode: LanguageMode, context: String) -> Bool {
-        isHallucination(text, mode: mode) || (text.count >= 8 && context.contains(text))
+    /// Far fewer characters than the amount of sound suggests: the model probably lost speech.
+    /// Judged on voiced time, so slow speech with long pauses is not affected.
+    private func isTooShort(_ text: String, voiced: Double) -> Bool {
+        voiced >= sparseCheckSeconds && Double(Self.letterCount(text)) < voiced * minCharactersPerVoicedSecond
+    }
+
+    private func isClearlyLonger(_ text: String, than other: String) -> Bool {
+        let count = Self.letterCount(text), otherCount = Self.letterCount(other)
+        return count > 0 && (otherCount == 0 || (Double(count) >= Double(otherCount) * 1.3 && count >= otherCount + 5))
+    }
+
+    private static func letterCount(_ text: String) -> Int {
+        text.filter { $0.isLetter || $0.isNumber }.count
     }
 
     private func isHallucination(_ text: String, mode: LanguageMode) -> Bool {
@@ -612,11 +697,11 @@ final class TranscriptionController: ObservableObject {
         return false
     }
 
-    private func transcribeWithMain(_ samples: [Float], mode: LanguageMode, context: String, allowRetry: Bool) async -> String {
+    private func transcribeWithMain(_ samples: [Float], mode: LanguageMode, allowRetry: Bool) async -> String {
         guard let mainModel else { return "" }
         mainRunCount += 1
         defer { mainRunCount -= 1 }
-        return await transcribe(samples, with: mainModel, mode: mode, context: context, allowRetry: allowRetry) ?? ""
+        return await transcribe(samples, with: mainModel, mode: mode, allowRetry: allowRetry) ?? ""
     }
 
     /// 1回目の結果が空（Whisper が「無音」「自信がない」と判断して区間ごと捨てた）なのに音が鳴っていた場合、
@@ -625,29 +710,26 @@ final class TranscriptionController: ObservableObject {
     /// 日本語＋英語・自動判定では、日本語固定で英語が空振りすることもあるので言語自動判定で起こし直す。
     /// 失敗したときは errorMessage に理由を入れて nil を返す。
     private func transcribe(
-        _ samples: [Float], with model: LoadedModel, mode: LanguageMode, context: String, allowRetry: Bool
+        _ samples: [Float], with model: LoadedModel, mode: LanguageMode, allowRetry: Bool
     ) async -> String? {
         if let cohere = model.cohere {
             return await transcribe(samples, with: cohere, mode: mode, allowRetry: allowRetry)
         }
         guard let whisper = model.whisper else { return nil }
-        let styleTokens = model.stylePromptTokens[mode]
+        // The previous line is not given as context: large-v3 then leaves out much more speech
         var options = decodingOptions(for: mode)
-        options.promptTokens = allowRetry
-            ? promptTokens(base: styleTokens, context: context, whisper: whisper)
-            : styleTokens
+        options.promptTokens = model.stylePromptTokens[mode]
         let first = await runWhisper(whisper, samples, options: options)
         guard allowRetry, isHallucination(first ?? "", mode: mode) else { return first }
 
         let retryMode = mode == .mixed ? .auto : mode
         var retry = decodingOptions(for: retryMode)
-        // 例文が原因で空になることもあるので、再試行では直前の文だけを渡す
-        retry.promptTokens = promptTokens(base: nil, context: context, whisper: whisper)
+        // 例文が原因で空になることもあるので、再試行では渡さない
         // 再試行では「無音・自信なしなら捨てる」判定をゆるめる（音量はすでに RMS で確認済み）
         retry.noSpeechThreshold = 0.8
         retry.firstTokenLogProbThreshold = nil
         let second = await runWhisper(whisper, samples, options: retry)
-        let secondFailed = isHallucination(second ?? "", mode: mode)
+        let secondFailed = isHallucination(second ?? "", mode: mode) || retryHallucinations.contains(second ?? "")
         let outcome = secondFailed ? "still empty" : (second ?? "")
         log.notice("retry (\(mode.rawValue, privacy: .public)): \(outcome, privacy: .public)")
         return secondFailed ? first : second
@@ -675,14 +757,6 @@ final class TranscriptionController: ObservableObject {
             errorMessage = "文字起こしエラー: \(error.localizedDescription)"
             return nil
         }
-    }
-
-    /// 直前に確定した文（末尾の最大60文字）を Whisper の「前の文脈」として渡すトークン列を作る
-    private func promptTokens(base: [Int]?, context: String, whisper: WhisperKit) -> [Int]? {
-        guard !context.isEmpty, let tokenizer = whisper.tokenizer else { return base }
-        let tokens = tokenizer.encode(text: " " + String(context.suffix(60)))
-            .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-        return (base ?? []) + tokens
     }
 
     private func decodingOptions(for mode: LanguageMode) -> DecodingOptions {
@@ -723,22 +797,29 @@ final class TranscriptionController: ObservableObject {
 
     // MARK: - 音声ユーティリティ
 
-    /// Silence threshold scaled to how loud the speech has been, so that quiet videos are not dropped as silence.
-    private var silenceThreshold: Float {
-        min(silenceRMS, max(minSilenceRMS, recentLoudness * silenceRelativeLevel))
+    /// Level below which the end of a buffer counts as silence. Scaled to the loudest sound in the same
+    /// buffer, so that a quiet speaker after a loud one is not taken for silence.
+    private func silenceThreshold(for samples: [Float]) -> Float {
+        min(silenceRMS, max(minSilenceRMS, (windowLevels(samples).max() ?? 0) * silenceRelativeLevel))
     }
 
-    private func updateLoudness(_ samples: [Float]) {
-        let now = ContinuousClock.now
-        if let lastLoudnessUpdate {
-            let elapsed = Self.seconds(now - lastLoudnessUpdate)
-            recentLoudness *= Float(pow(0.5, elapsed / loudnessHalfLifeSeconds))
-        }
-        lastLoudnessUpdate = now
-        let window = sampleRate / 4
-        for start in stride(from: 0, to: samples.count, by: window) {
-            recentLoudness = max(recentLoudness, rms(samples[start..<min(start + window, samples.count)]))
-        }
+    /// Level above which a 0.1 s window counts as sound when deciding whether to discard a segment.
+    /// Below silenceRMS on average, it must also stand out from the background, or steady noise would pass.
+    private func voiceThreshold(for samples: [Float]) -> Float {
+        guard rms(samples) < silenceRMS else { return silenceThreshold(for: samples) }
+        let levels = windowLevels(samples).sorted()
+        return max(minSilenceRMS, levels.isEmpty ? 0 : levels[levels.count / 5] * 2)
+    }
+
+    private func voicedSeconds(in samples: [Float]) -> Double {
+        let threshold = voiceThreshold(for: samples)
+        return Double(windowLevels(samples).filter { $0 >= threshold }.count) / 10
+    }
+
+    /// RMS of each 0.1 s window
+    private func windowLevels(_ samples: [Float]) -> [Float] {
+        let window = sampleRate / 10
+        return stride(from: 0, to: samples.count, by: window).map { rms(samples[$0..<min($0 + window, samples.count)]) }
     }
 
     private func rms<C: Collection>(_ samples: C) -> Float where C.Element == Float {
@@ -751,11 +832,11 @@ final class TranscriptionController: ObservableObject {
     /// 前後の無音を除いた範囲を返す（0.1秒単位）。全体が無音しきい値未満なら全範囲
     private func speechRange(in samples: [Float]) -> Range<Int> {
         let window = sampleRate / 10
-        let loud = stride(from: 0, to: samples.count, by: window).filter {
-            rms(samples[$0..<min($0 + window, samples.count)]) >= silenceThreshold
-        }
-        guard let first = loud.first, let last = loud.last else { return 0..<samples.count }
-        return first..<min(last + window, samples.count)
+        let threshold = voiceThreshold(for: samples)
+        let levels = windowLevels(samples)
+        guard let first = levels.firstIndex(where: { $0 >= threshold }),
+              let last = levels.lastIndex(where: { $0 >= threshold }) else { return 0..<samples.count }
+        return first * window..<min((last + 1) * window, samples.count)
     }
 
     /// from〜to 秒の範囲で、0.1秒窓の音量が最小になる位置を返す
@@ -785,7 +866,7 @@ final class TranscriptionController: ObservableObject {
         let lower = Int(minSegmentSeconds * Double(sampleRate))
         let upper = min(samples.count - window, Int(maxSegmentSeconds * Double(sampleRate)) - window)
         guard upper >= lower else { return nil }
-        let threshold = max(silenceThreshold, rms(samples) * pauseRelativeLevel)
+        let threshold = max(silenceThreshold(for: samples), rms(samples) * pauseRelativeLevel)
         var i = upper
         while i >= lower {
             if rms(samples[i..<(i + window)]) < threshold {

@@ -185,6 +185,12 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     if let line = item.line {
+                                        if line.isFromSecondModel {
+                                            Text("比較モデルの結果で補いました")
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                                .help("主のモデルが発言を落としたとみられるため、比較モデルの結果を本文に使っています。")
+                                        }
                                         TranscriptEntry(
                                             text: line.text,
                                             translation: line.translation,
@@ -244,13 +250,14 @@ struct ContentView: View {
         }
     }
 
-    /// Lines in order, plus segments that only the second model could transcribe
+    /// Lines in order, plus segments where only the second model found text, too little to be used as a line
     private var timelineItems: [TimelineItem] {
         let comparisons = controller.comparisons
         let items = controller.lines.map {
             TimelineItem(id: $0.id, time: $0.time, line: $0, comparison: comparisons[$0.id])
         }
-        let missed = comparisons.values.filter { $0.main.isEmpty && $0.second != nil }.map {
+        let lineIDs = Set(items.map(\.id))
+        let missed = comparisons.values.filter { $0.main.isEmpty && $0.second != nil && !lineIDs.contains($0.id) }.map {
             TimelineItem(id: $0.id, time: $0.time, line: nil, comparison: $0)
         }
         return missed.isEmpty ? items : (items + missed).sorted { $0.time < $1.time }
@@ -270,6 +277,12 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .help("音は鳴っていたのに文字にならなかった区間の数です。詳しくはターミナルで log stream --predicate 'subsystem == \"ChromeTranscriber\"' を実行すると見られます。")
+            }
+            if controller.silentSegments > 0 {
+                Text("無音扱い \(controller.silentSegments) 区間")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("かすかな音はあったものの、声とみなせるほどの長さや大きさがなく、文字にしなかった区間の数です。一定の雑音や、とても小さい声が含まれます。")
             }
             comparisonSummary
             Text(AppVersion.display)
